@@ -1,13 +1,26 @@
 /** Translate the host's input once and expose only the bot fields it needs. */
-import { requestRecall } from "./client.ts";
-import type { BotStatusChange, CreateBotRequest, RecallBot } from "./types.ts";
+import { randomUUID } from "node:crypto";
+import { RecallNetworkError, requestRecall, retryIdempotent } from "./client.ts";
+import type { BotRecording, BotStatusChange, CreateBotRequest, RecallBot } from "./types.ts";
 
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+export function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+}
+
+export function parseMeetingUrl(meetingUrl: string): URL {
+  const url = URL.parse(meetingUrl);
+  if (!url || url.protocol !== "https:" || url.username || url.password) {
+    throw new Error("Provide an HTTPS meeting URL without embedded credentials.");
+  }
+  return url;
+}
 
 interface BotOptions {
   meetingUrl: string;
   botName?: string;
   metadata?: Record<string, string>;
+  idempotencyKey?: string;
+  recordingConfig?: CreateBotRequest["recording_config"];
 }
 
 // The network can return any JSON value, regardless of our TypeScript interfaces.
@@ -26,27 +39,53 @@ function readStatus(change: unknown): BotStatusChange {
 
 async function readBot(response: Response, expectedId?: string): Promise<RecallBot> {
   const bot: unknown = await response.json().catch((error: unknown) => {
-    if (error instanceof Error && error.name === "TimeoutError") {
-      throw new Error("Recall timed out while sending the bot response.");
+    if (error instanceof TypeError || (error instanceof Error && error.name === "TimeoutError")) {
+      throw new RecallNetworkError("Recall stopped sending the bot response.");
     }
     throw new Error("Could not read the Recall bot response as JSON.");
   });
-  if (!isRecord(bot) || typeof bot.id !== "string" || !uuid.test(bot.id) ||
+  if (!isRecord(bot) || !isUuid(bot.id) ||
       (expectedId && bot.id.toLowerCase() !== expectedId.toLowerCase())) {
     throw new Error("Recall returned a missing, invalid or unexpected bot ID.");
   }
   if (!Array.isArray(bot.status_changes)) {
     throw new Error("Recall returned no bot status history.");
   }
-  return { id: bot.id, status_changes: bot.status_changes.map(readStatus) };
+  const result: RecallBot = { id: bot.id, status_changes: bot.status_changes.map(readStatus) };
+  if (bot.recordings !== undefined) {
+    if (!Array.isArray(bot.recordings)) throw new Error("Recall returned invalid recordings.");
+    result.recordings = bot.recordings.map(readRecording);
+  }
+  return result;
 }
 
-export async function createBot({ meetingUrl, botName, metadata }: BotOptions): Promise<RecallBot> {
-  const url = URL.parse(meetingUrl);
-  if (!url || url.protocol !== "https:" || url.username || url.password) {
-    throw new Error("Provide an HTTPS meeting URL without embedded credentials.");
+function readRecording(value: unknown): BotRecording {
+  if (!isRecord(value) || !isUuid(value.id) ||
+      !isRecord(value.status) || typeof value.status.code !== "string") {
+    throw new Error("Recall returned an invalid recording.");
   }
-  const body: CreateBotRequest = { meeting_url: meetingUrl.trim() };
+  const media = isRecord(value.media_shortcuts) ? value.media_shortcuts : {};
+  return {
+    id: value.id,
+    status: value.status.code,
+    videoAvailable: hasDownload(media.video_mixed),
+    transcriptAvailable: hasDownload(media.transcript),
+  };
+}
+
+// Signed URLs grant access to the media. Keep them out of logs and saved bot state.
+function hasDownload(media: unknown): boolean {
+  if (!isRecord(media) || !isRecord(media.data)) return false;
+  const url = media.data.download_url;
+  return typeof url === "string" && URL.parse(url)?.protocol === "https:";
+}
+
+export async function createBot({
+  meetingUrl, botName, metadata, recordingConfig, idempotencyKey = randomUUID(),
+}: BotOptions): Promise<RecallBot> {
+  if (!isUuid(idempotencyKey)) throw new Error("Use a UUID for the bot creation key.");
+  const body: CreateBotRequest = { meeting_url: parseMeetingUrl(meetingUrl).href };
+  if (recordingConfig) body.recording_config = recordingConfig;
   if (botName !== undefined) {
     if (!botName.trim() || botName.trim().length > 100) {
       throw new Error("Use a bot name between 1 and 100 characters.");
@@ -58,13 +97,14 @@ export async function createBot({ meetingUrl, botName, metadata }: BotOptions): 
         Object.values(metadata).some(value => typeof value !== "string" || value.length > 500)) {
       throw new Error("Use a metadata object with string values of at most 500 characters.");
     }
-    body.metadata = metadata;
+    body.metadata = { ...metadata };
   }
-  return readBot(await requestRecall("POST", "bot/", body));
+  // A fresh key belongs to a new logical call, never to an individual HTTP attempt.
+  return retryIdempotent(async () => readBot(await requestRecall("POST", "bot/", body, idempotencyKey)));
 }
 
 function botPath(id: string): string {
-  if (!uuid.test(id)) throw new Error("Provide a valid Recall bot UUID.");
+  if (!isUuid(id)) throw new Error("Provide a valid Recall bot UUID.");
   return `bot/${id}/`;
 }
 

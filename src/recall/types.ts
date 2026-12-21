@@ -3,6 +3,13 @@ export interface CreateBotRequest {
   meeting_url: string;
   bot_name?: string;
   metadata?: Record<string, string>;
+  recording_config?: {
+    transcript: {
+      provider: { recallai_streaming: { mode: "prioritize_low_latency"; language_code: "en" } };
+      diarization: { use_separate_streams_when_available: true };
+    };
+    realtime_endpoints: { type: "webhook"; url: string; events: ["transcript.data"] }[];
+  };
 }
 
 export interface BotStatusChange {
@@ -11,7 +18,15 @@ export interface BotStatusChange {
   sub_code?: string | null;
 }
 
+export interface BotRecording {
+  id: string;
+  status: string;
+  videoAvailable: boolean;
+  transcriptAvailable: boolean;
+}
+
 export interface RecallBot {
   id: string;
   status_changes: BotStatusChange[];
+  recordings?: BotRecording[];
 }

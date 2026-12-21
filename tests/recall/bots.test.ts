@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
@@ -22,6 +22,7 @@ const originalFetch = globalThis.fetch;
 beforeEach(() => {
   process.env = { ...originalEnv, RECALL_REGION: "eu-central-1", RECALL_API_KEY: "test-key" };
   delete process.env.RECALL_TEST_MEETING_URL;
+  delete process.env.RECALL_LIVE_TRANSCRIPTION;
   globalThis.fetch = async () => { throw new Error("Unexpected network call"); };
 });
 
@@ -106,19 +107,69 @@ test("HTTP failures expose a status and safe advice without echoing the body", a
   }
 });
 
-test("timeouts and network errors never retry a create or echo private details", async t => {
+test("network failures stop after three attempts per operation and keep the same key", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error(meetingUrl); });
   await assert.rejects(createBot({ meetingUrl }), /Check connectivity/);
   const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
   await assert.rejects(createBot({ meetingUrl }), /timed out/);
   assert.equal(timeout.mock.calls[0].arguments[0], 10_000);
-  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fetch.mock.callCount(), 6);
+  const keys = fetch.mock.calls.map(call => new Headers(call.arguments[1]?.headers).get("idempotency-key"));
+  assert.ok(keys[0]);
+  assert.ok(keys[3]);
+  assert.notEqual(keys[0], keys[3]);
+  assert.deepEqual(keys, [keys[0], keys[0], keys[0], keys[3], keys[3], keys[3]]);
+});
+
+test("a lost response and an in-progress conflict replay one logical create", async t => {
+  const calls: RequestInit[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    calls.push(options);
+    if (calls.length === 1) throw new Error("Lost response");
+    if (calls.length === 2) {
+      return new Response("Another request with this Idempotency-Key is being processed.", { status: 409 });
+    }
+    return Response.json(created, { status: 201 });
+  });
+  const result = await createBot({ meetingUrl, idempotencyKey: id });
+  assert.equal(result.id, id);
+  assert.equal(calls.length, 3);
+  for (const request of calls) {
+    assert.equal(new Headers(request.headers).get("idempotency-key"), id);
+    assert.equal(request.body, calls[0].body);
+  }
+});
+
+test("permanent errors, ordinary conflicts and long retry delays stop immediately", async t => {
+  for (const status of [400, 401, 409, 429, 500, 507]) {
+    const fetch = t.mock.method(globalThis, "fetch", async () =>
+      new Response("private input", { status, headers: { "Retry-After": "60" } }));
+    await assert.rejects(createBot({ meetingUrl }), RecallHttpError);
+    assert.equal(fetch.mock.callCount(), 1);
+  }
+});
+
+test("recordings expose availability for each segment without leaking private links", async t => {
+  const log = t.mock.method(console, "log", () => {});
+  const media = { data: { download_url: "https://example.test/private?signature=secret" } };
+  const recordings = [
+    { id, status: { code: "done" }, media_shortcuts: { video_mixed: media, transcript: null } },
+    { id: id.replace(/1$/, "2"), status: { code: "processing" }, media_shortcuts: { transcript: media } },
+  ];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...created, recordings }));
+  const bot = await getBot(id);
+  assert.deepEqual(bot.recordings, [
+    { id, status: "done", videoAvailable: true, transcriptAvailable: false },
+    { id: recordings[1].id, status: "processing", videoAvailable: false, transcriptAvailable: true },
+  ]);
+  await runCommand(["recordings", id]);
+  assert.doesNotMatch(JSON.stringify([bot, log.mock.calls]), /secret|private/);
 });
 
 test("invalid JSON, mismatched IDs and malformed histories fail explicitly", async t => {
   t.mock.method(globalThis, "fetch", async () => new Response("not JSON"));
   await assert.rejects(getBot(id), /JSON/);
-  for (const value of [null, "text", [], {}, { id, status_changes: [null] }, { ...created, id: id.replace(/1$/, "2") }, { id }, { id, status_changes: [{}] }]) {
+  for (const value of [null, "text", [], {}, { ...created, recordings: [null] }, { ...created, recordings: {} }, { id, status_changes: [null] }, { ...created, id: id.replace(/1$/, "2") }, { id }, { id, status_changes: [{}] }]) {
     t.mock.method(globalThis, "fetch", async () => Response.json(value));
     await assert.rejects(getBot(id), /Recall returned/);
   }
@@ -137,7 +188,26 @@ test("leave targets the explicit bot, accepts an empty response and reports HTTP
   await assert.rejects(leaveBot(id), /HTTP 400/);
 });
 
-test("the CLI saves only the ID and reopens the same bot without creating another", async t => {
+test("a restarted CLI keeps pending keys and refuses to replay stale operations", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "recall-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  process.env.RECALL_TEST_MEETING_URL = meetingUrl;
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 500 }));
+  await assert.rejects(runCommand(["create"], directory), /HTTP 500/);
+  await assert.rejects(runCommand(["create"], directory), /HTTP 500/);
+  const keys = fetch.mock.calls.map(call => new Headers(call.arguments[1]?.headers).get("idempotency-key"));
+  assert.ok(keys[0]);
+  assert.equal(keys[0], keys[1]);
+  const folder = join(directory, "calls");
+  const path = join(folder, (await readdir(folder))[0], "1.json");
+  const raw = await readFile(path, "utf8");
+  assert.doesNotMatch(raw, /private|test-key/);
+  await writeFile(path, JSON.stringify({ key: keys[0], startedAt: Date.now() - 3600_000 }));
+  await assert.rejects(runCommand(["create"], directory), /safe retry window/);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("the CLI saves the ID and reopens the same bot without creating another", async t => {
   const directory = await mkdtemp(join(tmpdir(), "recall-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const log = t.mock.method(console, "log", () => {});

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import test from "node:test";
 import { createApp } from "../src/server.ts";
 
-test("only the health route is available", async () => {
+test("health works without credentials and private files stay inaccessible", async () => {
   const server = createApp().listen(0, "127.0.0.1");
   try {
     await once(server, "listening");

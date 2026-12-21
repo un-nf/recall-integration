@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { beforeEach, afterEach } from "node:test";
+import { runCommand } from "../../src/recall/cli.ts";
+import { recoverBot, stopRecovery } from "../../src/meetings/recovery.ts";
+import type { StatusEvent } from "../../src/meetings/events.ts";
+import type { CreateBotRequest } from "../../src/recall/types.ts";
+
+const env = process.env;
+const originalFetch = globalThis.fetch;
+const reason = "google_meet_internal_error";
+let directory: string;
+let creates: { key: string; body: CreateBotRequest }[];
+let status: string;
+let waits: number[];
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), "recall-recovery-"));
+  process.env = {
+    RECALL_AUTO_RECOVERY: "true", RECALL_API_KEY: "test-key", RECALL_REGION: "us-west-2",
+    RECALL_TEST_MEETING_URL: "https://meet.google.com/abc-defg-hij",
+  };
+  creates = [];
+  waits = [];
+  status = "fatal";
+  globalThis.fetch = async (url, options) => {
+    if (options?.method === "POST") {
+      const key = new Headers(options.headers).get("Idempotency-Key")!;
+      creates.push({ key, body: JSON.parse(String(options.body)) });
+      return Response.json({ id: randomUUID(), status_changes: [] }, { status: 201 });
+    }
+    const id = String(url).split("/").at(-2);
+    return Response.json({ id, status_changes: [
+      { code: status, created_at: new Date().toISOString(), sub_code: reason },
+    ] });
+  };
+});
+
+afterEach(async () => {
+  process.env = env;
+  globalThis.fetch = originalFetch;
+  await rm(directory, { recursive: true, force: true });
+});
+
+async function failure(): Promise<StatusEvent> {
+  return {
+    botId: await readFile(join(directory, "last-bot-id"), "utf8"),
+    event: "bot.fatal", channel: "dashboard", subCode: reason, updatedAt: new Date().toISOString(),
+  };
+}
+
+async function pause(ms: number) { waits.push(ms); }
+
+test("two replacements keep one meeting ID and use separate request keys", async () => {
+  await runCommand(["create"], directory);
+  const first = await failure();
+  await Promise.all([recoverBot(directory, first, pause), recoverBot(directory, first, pause)]);
+  const second = await failure();
+  assert.notEqual(first.botId, second.botId);
+  await recoverBot(directory, first, pause);
+  await recoverBot(directory, second, pause);
+  const third = await failure();
+  assert.notEqual(second.botId, third.botId);
+  assert.equal(await recoverBot(directory, third, pause), undefined);
+  assert.equal(creates.length, 3);
+  assert.deepEqual(waits, [5000, 15000]);
+  assert.equal(new Set(creates.map(c => c.key)).size, 3);
+  assert.ok(creates[0].body.metadata?.meeting_id);
+  assert.equal(new Set(creates.map(c => c.body.metadata?.meeting_id)).size, 1);
+  assert.ok(creates.every(c => !c.body.recording_config));
+});
+
+test("blocked, stale, unrelated, nonfatal and unconfirmed events never create a replacement", async () => {
+  await runCommand(["create"], directory);
+  const original = await failure();
+  for (const change of [
+    { botId: randomUUID() }, { event: "bot.call_ended" }, { event: "transcript.failed" },
+    { updatedAt: new Date(0).toISOString() }, { subCode: "google_meet_bot_blocked" },
+    { subCode: "bot_kicked_from_call" }, { subCode: "unrecognized" }, { subCode: null },
+  ]) {
+    await recoverBot(directory, { ...original, ...change }, pause);
+  }
+  assert.deepEqual(waits, []);
+  status = "joining_call";
+  await recoverBot(directory, original, pause);
+  status = "fatal";
+  await recoverBot(directory, original, async () => stopRecovery(directory, original.botId));
+  assert.equal(creates.length, 1);
+});
+
+test("recovery must be enabled at creation and at delivery", async () => {
+  delete process.env.RECALL_AUTO_RECOVERY;
+  await runCommand(["create"], directory);
+  await recoverBot(directory, await failure(), pause);
+  process.env.RECALL_AUTO_RECOVERY = "true";
+  await recoverBot(directory, await failure(), pause);
+  assert.equal(creates.length, 1);
+  assert.deepEqual(waits, []);
+});
+
+test("the live option requires a secure origin and subscribes only to final speech", async () => {
+  process.env.RECALL_LIVE_TRANSCRIPTION = "true";
+  process.env.PUBLIC_API_BASE_URL = "http://example.test";
+  await assert.rejects(runCommand(["create"], directory), /HTTPS origin/);
+  process.env.PUBLIC_API_BASE_URL = "https://example.test";
+  await assert.rejects(runCommand(["create"], directory), /VERIFICATION_SECRET/);
+  assert.equal(creates.length, 0);
+  process.env.RECALL_WORKSPACE_VERIFICATION_SECRET = "whsec_" + Buffer.from("test-key").toString("base64");
+  await runCommand(["create"], directory);
+  const config = creates[0].body.recording_config!;
+  assert.deepEqual(config.realtime_endpoints, [{
+    type: "webhook", url: "https://example.test/webhooks/transcript", events: ["transcript.data"],
+  }]);
+  assert.equal(config.transcript.provider.recallai_streaming.mode, "prioritize_low_latency");
+  assert.doesNotMatch(JSON.stringify(config), /test-key|whsec_|transcript.done|bot.done/);
+});

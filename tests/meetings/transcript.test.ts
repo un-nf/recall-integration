@@ -12,6 +12,7 @@ const words = [
   { text: "!", start_timestamp: { relative: 62.7 }, end_timestamp: { relative: 62.75 } },
 ];
 
+// Speaker zero is a valid participant. A crafted name must not clear the terminal or inject another line. The fixed recording clock makes the latency calculation deterministic.
 test("formats speaker zero, relative time and delay without terminal escape sequences", () => {
   const participant = { id: 0, name: "Alex\n\x1b[2JSmith" };
   const line = readUtterance({ participant, words }, 64_000);
@@ -21,6 +22,7 @@ test("formats speaker zero, relative time and delay without terminal escape sequ
   assert.match(formatUtterance(line, 2000), /timing unavailable/);
 });
 
+// Missing timing and identity are legitimate provider cases. Keep the text readable, leave the role unknown and never display a fabricated zero-millisecond delivery.
 test("missing speaker, missing last timestamp or missing clock never implies a role or delay", () => {
   const line = readUtterance({ words: [...words, { text: "\r\nnext", end_timestamp: null }] }, 64_000);
   assert.equal(line.endSeconds, null);
@@ -29,6 +31,7 @@ test("missing speaker, missing last timestamp or missing clock never implies a r
   assert.equal(formatUtterance(anonymous), "[--:--] Speaker (#9)  |  Yes  |  timing unavailable");
 });
 
+// Feed malformed provider JSON directly into normalization. Invalid types, blank speech and impossible timing must fail before console display or downstream coaching.
 test("invalid live fields are rejected before display", () => {
   for (const bad of [
     { participant: { id: "1" }, words }, { participant: { name: 4 }, words },
@@ -40,6 +43,7 @@ test("invalid live fields are rejected before display", () => {
   }
 });
 
+// Simulate a slow first lookup followed by a different recording whose lookup fails. Speech should display immediately and each recording must own its clock, even across a failed request.
 test("speech appears immediately and each recording gets its own clock lookup", async () => {
   const bot = { id: randomUUID() };
   const recording = { id: randomUUID() };
@@ -69,4 +73,26 @@ test("speech appears immediately and each recording gets its own clock lookup", 
   assert.match(lines[4], /without timing/);
   assert.deepEqual(requests, [[bot.id, recording.id], [bot.id, otherId]]);
   assert.doesNotMatch(lines.join(" "), /private error/);
+});
+
+// Measure from the final word, including when the clock arrives asynchronously.
+// The threshold must not change which words are printed or repeat the speech.
+test("live warnings start at thirty seconds for both first and cached timing", async () => {
+  const bot = { id: randomUUID() };
+  const recording = { id: randomUUID() };
+  const event = parseEvent("live", {
+    event: "transcript.data", data: { bot, recording, transcript: { id: randomUUID() }, data: { words } },
+  }, 92_750);
+  assert.ok(event?.channel === "live");
+  const lines: string[] = [];
+  const show = createLiveDisplay(async () => 0, line => lines.push(line));
+  show(event);
+  await setImmediate();
+  const tag = `bot=${bot.id.slice(0, 8)} rec=${recording.id.slice(0, 8)}`;
+  assert.ok(lines[0].startsWith(`[LIVE] ${tag}`));
+  assert.equal(lines[1], `[LIVE] [WARNING] ${tag} First speech delivery | ~30000 ms`);
+  show({ ...event, utterance: { ...event.utterance, receivedAtMs: 92_749 } });
+  assert.ok(lines[2].startsWith(`[LIVE] ${tag}`));
+  show(event);
+  assert.ok(lines[3].startsWith(`[LIVE] [WARNING] ${tag}`));
 });

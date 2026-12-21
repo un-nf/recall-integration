@@ -3,7 +3,8 @@
  */
 import { createServer, type IncomingMessage } from "node:http";
 import { createLiveDisplay } from "./meetings/transcript.ts";
-import { parseEvent, recordDelivery, type LiveEvent, type StatusEvent } from "./meetings/events.ts";
+import { deliveryLine } from "./meetings/logging.ts";
+import { parseEvent, saveDelivery, type LiveEvent, type StatusEvent } from "./meetings/events.ts";
 import { recoverBot, recentFailures } from "./meetings/recovery.ts";
 import { verifyWebhook, WebhookError } from "./recall/webhooks.ts";
 
@@ -49,16 +50,18 @@ export function createApp(directory = ".local", onLive?: (event: LiveEvent) => v
         throw new WebhookError(400);
       }
       const event = parseEvent(channel, value, receivedAtMs);
-      if (!event || !recordDelivery(directory, id, event, receivedAtMs)) {
+      if (!event) {
         response.writeHead(204).end();
         return;
       }
-      response.writeHead(202).end();
-      if (event.channel === "live" && onLive) {
+      const result = saveDelivery(directory, id, event, receivedAtMs);
+      response.writeHead(result.duplicate ? 204 : 202).end();
+      if (!result.duplicate && event.channel === "live" && onLive) {
         onLive(event);
         return;
       }
-      console.log(event.channel, event.event, event.botId);
+      console.log(deliveryLine(event, result, receivedAtMs));
+      if (result.duplicate) return;
       if (event.channel === "dashboard" && event.event === "bot.fatal") {
         // Never delay the acknowledgement for a timer or outbound API request.
         void handleStatus(directory, event).catch(() => {

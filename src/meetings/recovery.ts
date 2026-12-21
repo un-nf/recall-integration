@@ -6,6 +6,9 @@ import { demoRequest, roomScope, startSession } from "./dispatch.ts";
 import { hash, instant, latest, markStopped, transaction, withRoomLock } from "./store.ts";
 import type { StatusEvent } from "./events.ts";
 
+// Business policy for the demo. Only replace a bot for a confirmed platform
+// failure. An admission denial, removal or ordinary hangup must stay final.
+// Keep these reasons aligned with the provider's documented fatal subcodes.
 const transient = new Set([
   "google_meet_internal_error", "zoom_connection_failed",
   "microsoft_teams_internal_error", "microsoft_teams_call_dropped",
@@ -58,6 +61,9 @@ export async function recoverBot(directory: string, event: StatusEvent, pause = 
   if (process.env.RECALL_AUTO_RECOVERY !== "true" || !meetingUrl || event.event !== "bot.fatal" ||
       !event.subCode || !transient.has(event.subCode) || !fresh(event.updatedAt)) return;
 
+  // A real CRM must load the owning customer, original actor, assistant and
+  // occurrence by bot ID. Never take a replacement URL from a webhook.
+  // This scaffold recovers only the currently selected demo customer's bot.
   const request = demoRequest(meetingUrl);
   const scope = roomScope(request);
   const token = hash([directory, scope, event.botId]);

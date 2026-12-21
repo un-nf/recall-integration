@@ -68,6 +68,7 @@ async function send(path: string, body: string, headers = signed(body)) {
   return (await fetch(origin + path, { method: "POST", body, headers })).status;
 }
 
+// Send terminal events for all three resource types through the real HTTP handler. They share a bot ID but must remain separately queryable so bot shutdown cannot substitute for transcript readiness.
 test("signed dashboard events keep bot, recording and transcript statuses distinct", async () => {
   const names = ["bot.in_call_recording", "bot.call_ended", "bot.done", "recording.done", "transcript.done"];
   for (const name of names) assert.equal(await send(dashboard, payload(name)), 202);
@@ -80,6 +81,7 @@ test("signed dashboard events keep bot, recording and transcript statuses distin
   assert.doesNotMatch(JSON.stringify(events), /never-store/);
 });
 
+// Sign exact bytes, then change a single byte and try the wrong routes. Only the valid request can reach the in-memory speech callback. Check the saved row separately for accidental disclosure of speech or participant details.
 test("real-time speech has a separate route and saves no words or names", async () => {
   const body = payload("transcript.data");
   assert.equal(await send(dashboard, body), 422);
@@ -106,6 +108,7 @@ test("real-time speech has a separate route and saves no words or names", async 
   assert.doesNotMatch(raw, /never-store/);
 });
 
+// Race two HTTP requests with the same signed message ID. Exactly one should commit a fact and return 202. The loser returns 204 so the provider knows that delivery needs no further retries.
 test("parallel retries of a signed delivery produce one record", async () => {
   const body = payload("recording.failed");
   const headers = signed(body);
@@ -114,6 +117,7 @@ test("parallel retries of a signed delivery produce one record", async () => {
   assert.equal(transaction(directory, db => db.prepare("SELECT * FROM events").all()).length, 1);
 });
 
+// Each variation intentionally breaks one part of the trust boundary. No signature, invalid clock, bad body, unknown event or oversized request may create an event or trigger recovery.
 test("raw body verification rejects missing, stale, future, tampered and wrong signatures", async () => {
   const body = payload("bot.done");
   for (const headers of [{}, signed(body, -600), signed(body, 600), signed(body, 0, legacy),
@@ -128,6 +132,7 @@ test("raw body verification rejects missing, stale, future, tampered and wrong s
   assert.deepEqual(await readdir(directory), []);
 });
 
+// Legacy workspaces sign dashboard events with a different key and header prefix. A valid dashboard signature must never authorize a live transcript on the other endpoint.
 test("legacy Svix authentication applies only to the dashboard", async () => {
   const status = payload("bot.done");
   const speech = payload("transcript.data");
@@ -138,10 +143,80 @@ test("legacy Svix authentication applies only to the dashboard", async () => {
   assert.equal(await send(live, speech), 202);
 });
 
+// Simulate a deployment with a missing secret. The process can still answer health checks, but both protected routes must fail closed and tell Recall that delivery did not succeed.
 test("missing webhook configuration fails closed while health stays public", async () => {
   delete process.env.RECALL_WORKSPACE_VERIFICATION_SECRET;
   assert.equal(await send(dashboard, payload("bot.done")), 503);
   assert.equal(await send(live, payload("transcript.data")), 503);
   assert.equal((await fetch(origin + "/health")).status, 200);
   assert.equal((await fetch(origin + dashboard)).status, 404);
+});
+
+// Reproduce an old bot's delayed webhook arriving mid-call. Age and order
+// are independent. A different bot can have an equally late first status.
+test("dashboard logs explain stale, delayed and duplicate deliveries without losing history", async t => {
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const recent = payload("bot.done");
+  assert.equal(await send(dashboard, recent), 202);
+  assert.equal(lines[0], `[STATUS] bot=${botId} bot.done`);
+
+  const late = JSON.parse(payload("bot.joining_call"));
+  late.data.data.updated_at = new Date(Date.now() - 248_000).toISOString();
+  const body = JSON.stringify(late);
+  const headers = signed(body);
+  assert.equal(await send(dashboard, body, headers), 202);
+  assert.ok(lines[1].startsWith(`[STALE] [WARNING] bot=${botId} bot.joining_call`));
+  assert.match(lines[1], /superseded by bot.done .*delayed \d+s/);
+
+  // Both an identical delivery and a new message ID for the same fact are duplicates.
+  assert.equal(await send(dashboard, body, headers), 204);
+  assert.equal(await send(dashboard, body), 204);
+  assert.ok(lines[2].startsWith("[DUPLICATE]"));
+  assert.equal(lines[3], lines[2]);
+  const other = randomUUID();
+  late.data.bot.id = other;
+  assert.equal(await send(dashboard, JSON.stringify(late)), 202);
+  assert.ok(lines[4].startsWith(`[STATUS] [WARNING] bot=${other} bot.joining_call`));
+  assert.equal(transaction(directory, db => db.prepare("SELECT count(*) AS n FROM events").get()?.n), 3);
+  assert.doesNotMatch(lines.join(" "), /never-store/);
+});
+
+// A completed recording does not close a sibling recording or its transcript.
+// Even a fast, out-of-order message can be stale without meriting a delay warning.
+test("stale labels are scoped to the exact media resource", async t => {
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const prior = new Date(Date.now() - 2_000).toISOString();
+  assert.equal(await send(dashboard, payload("recording.done")), 202);
+  const recording = JSON.parse(payload("recording.processing"));
+  recording.data.data.updated_at = prior;
+  assert.equal(await send(dashboard, JSON.stringify(recording)), 202);
+  assert.match(lines[1], /^\[STALE\] bot=.*recording.processing \| superseded by recording.done$/);
+  recording.data.recording.id = randomUUID();
+  assert.equal(await send(dashboard, JSON.stringify(recording)), 202);
+  assert.match(lines[2], /^\[STATUS\] .*recording.processing$/);
+  assert.equal(await send(dashboard, payload("transcript.done")), 202);
+  const transcript = JSON.parse(payload("transcript.processing"));
+  transcript.data.data.updated_at = prior;
+  assert.equal(await send(dashboard, JSON.stringify(transcript)), 202);
+  assert.match(lines[4], /^\[STALE\] .*transcript.processing \| superseded by transcript.done$/);
+  transcript.data.transcript.id = randomUUID();
+  assert.equal(await send(dashboard, JSON.stringify(transcript)), 202);
+  assert.match(lines[5], /^\[STATUS\] .*transcript.processing$/);
+});
+
+// A repeated speech event should be visible for debugging, but it must never
+// print a second speaker line, the raw text, or the signing headers.
+test("duplicate speech logs contain only resource identifiers and event type", async t => {
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const body = payload("transcript.data");
+  const headers = signed(body);
+  assert.equal(await send(live, body, headers), 202);
+  assert.equal(await send(live, body, headers), 204);
+  assert.equal(received.length, 1);
+  assert.deepEqual(lines, [
+    `[DUPLICATE] bot=${botId.slice(0, 8)} rec=${recordingId.slice(0, 8)} transcript.data`,
+  ]);
 });

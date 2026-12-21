@@ -55,6 +55,7 @@ async function failure(): Promise<StatusEvent> {
 
 async function pause(ms: number) { waits.push(ms); }
 
+// Replace the timer with a spy so the test can simulate both backoffs immediately. Duplicate failures and the third replacement attempt must not spend more credits or split the appointment.
 test("two replacements keep one meeting ID and use separate request keys", async () => {
   await runCommand(["create"], directory);
   const first = await failure();
@@ -74,6 +75,7 @@ test("two replacements keep one meeting ID and use separate request keys", async
   assert.ok(creates.every(c => !c.body.recording_config));
 });
 
+// The webhook is a hint. Try stale and unsupported reasons, mismatch the provider lookup and during the delay. Each path must stop before POST, even if a valid failure arrived first.
 test("blocked, stale, unrelated, nonfatal and unconfirmed events never create a replacement", async () => {
   await runCommand(["create"], directory);
   const original = await failure();
@@ -92,6 +94,7 @@ test("blocked, stale, unrelated, nonfatal and unconfirmed events never create a 
   assert.equal(creates.length, 1);
 });
 
+// A server configuration change alone must never opt an old call into automatic replacement. Both the initial request and the running worker must consent to this policy.
 test("recovery must be enabled at creation and at delivery", async () => {
   delete process.env.RECALL_AUTO_RECOVERY;
   await runCommand(["create"], directory);
@@ -102,6 +105,7 @@ test("recovery must be enabled at creation and at delivery", async () => {
   assert.deepEqual(waits, []);
 });
 
+// Exercise deployment mistakes before sending a bot. Once configured, inspect the outbound body for the separate live URL and ensure it contains neither signing secrets nor post-call event names.
 test("the live option requires a secure origin and subscribes only to final speech", async () => {
   process.env.RECALL_LIVE_TRANSCRIPTION = "true";
   process.env.PUBLIC_API_BASE_URL = "http://example.test";
@@ -119,6 +123,7 @@ test("the live option requires a secure origin and subscribes only to final spee
   assert.doesNotMatch(JSON.stringify(config), /test-key|whsec_|transcript.done|bot.done/);
 });
 
+// Pause the replacement POST in flight while the operator requests leave. After confirmation, the implicit CLI target should follow only this automatic successor. An unrelated appointment must remain untouched.
 test("a default leave follows a replacement already in flight without targeting another call", async () => {
   await runCommand(["create"], directory);
   const original = await failure();

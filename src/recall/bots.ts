@@ -28,6 +28,7 @@ interface BotOptions {
   botName?: string;
   metadata?: Record<string, string>;
   idempotencyKey?: string;
+  automaticLeave?: CreateBotRequest["automatic_leave"];
   recordingConfig?: CreateBotRequest["recording_config"];
 }
 
@@ -36,7 +37,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readStatus(change: unknown): BotStatusChange {
+export function readStatus(change: unknown): BotStatusChange {
   const { code, created_at, sub_code } = isRecord(change) ? change : {};
   if (typeof code !== "string" || !/^[\w.-]{1,150}$/.test(code) || typeof created_at !== "string" ||
       !validTimestamp(created_at) || (sub_code != null && (typeof sub_code !== "string" || !/^[\w.-]{1,150}$/.test(sub_code)))) {
@@ -95,11 +96,12 @@ function hasDownload(media: unknown): boolean {
 }
 
 export async function createBot({
-  meetingUrl, botName, metadata, recordingConfig, idempotencyKey = randomUUID(),
+  meetingUrl, botName, metadata, recordingConfig, automaticLeave, idempotencyKey = randomUUID(),
 }: BotOptions): Promise<RecallBot> {
   if (!isUuid(idempotencyKey)) throw new Error("Use a UUID for the bot creation key.");
   const body: CreateBotRequest = { meeting_url: parseMeetingUrl(meetingUrl).href };
   if (recordingConfig) body.recording_config = recordingConfig;
+  if (automaticLeave) body.automatic_leave = automaticLeave;
   if (botName !== undefined) {
     if (!botName.trim() || botName.trim().length > 100) {
       throw new Error("Use a bot name between 1 and 100 characters.");

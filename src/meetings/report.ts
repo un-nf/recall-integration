@@ -1,7 +1,8 @@
 /** Derive the view from committed facts. Never apply "last webhook wins". */
 import type { DatabaseSync } from "node:sqlite";
 import { isUuid } from "../recall/bots.ts";
-import { instant, replayWindow, transaction, type Session } from "./store.ts";
+import { compare, current, terminal } from "./lifecycle.ts";
+import { replayWindow, transaction, type Session } from "./store.ts";
 
 interface Fact {
   event: string;
@@ -10,21 +11,6 @@ interface Fact {
   subCode: string | null;
   recordingId: string | null;
   transcriptId: string | null;
-}
-
-const terminal = new Set(["bot.call_ended","bot.done","bot.fatal","recording.done","recording.failed",
-  "transcript.done","transcript.failed"]);
-const tieBreak = ["bot.joining_call","bot.in_waiting_room","bot.in_call_not_recording",
-  "bot.in_call_recording","bot.call_ended","bot.done","bot.fatal"];
-
-function compare(a: Fact, b: Fact) {
-  return instant(a.updatedAt) - instant(b.updatedAt) ||
-    tieBreak.indexOf(a.event) - tieBreak.indexOf(b.event) || a.event.localeCompare(b.event);
-}
-
-function current(history: Fact[]) {
-  const deleted = history.findLast(e => e.event.endsWith(".deleted"));
-  return (deleted ?? history.findLast(e => terminal.has(e.event)) ?? history.at(-1))?.event ?? "unknown";
 }
 
 function summarize(db: DatabaseSync, row: Session) {
@@ -53,6 +39,9 @@ function summarize(db: DatabaseSync, row: Session) {
     recordings.some(r => unavailable(r.status) || r.transcripts.some(t => unavailable(t.status)));
   const someReady = recordings.some(r => r.status === "recording.done" ||
     r.transcripts.some(t => t.status === "transcript.done"));
+  // Product decision for post-call reports. Require a transcript only when
+  // requested or observed. If your product needs a video download or generated
+  // report, track those jobs separately before claiming that work completed.
   const ready = recordings.length > 0 && recordings.every(r => r.status === "recording.done" &&
     (!row.live || r.transcripts.length > 0) && r.transcripts.every(t => t.status === "transcript.done"));
   let outcome: string;

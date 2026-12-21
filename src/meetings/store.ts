@@ -131,7 +131,24 @@ export function transaction<T>(directory: string, work: (db: DatabaseSync) => T)
     db.exec("PRAGMA busy_timeout=2500; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
     const version = db.prepare("PRAGMA user_version").get()!.user_version;
     if (version === 0) migrate(db, directory);
-    else if (version !== 1) throw new Error("Unexpected meetings database version.");
+    else if (version !== 1 && version !== 2) throw new Error("Unexpected meetings database version.");
+    if (version !== 2) {
+      // V1 did not retain separate owner IDs. Count unassigned open sessions
+      // conservatively until a terminal webhook or a provider lookup identifies departure.
+      db.exec(`
+        ALTER TABLE sessions ADD COLUMN customerKey TEXT;
+        ALTER TABLE sessions ADD COLUMN actorKey TEXT;
+        ALTER TABLE sessions ADD COLUMN released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1));
+        CREATE INDEX occupied ON sessions(customerKey,actorKey) WHERE released=0 AND phase<>'rejected';
+        CREATE INDEX starts ON sessions(startedAt,actorKey);
+        UPDATE sessions SET released=1 WHERE botId IS NOT NULL AND (
+          EXISTS (SELECT 1 FROM events e WHERE e.botId=sessions.botId
+            AND event IN ('bot.call_ended','bot.fatal','bot.done')) OR
+          EXISTS (SELECT 1 FROM sessions newer WHERE newer.scope=sessions.scope AND newer.seq>sessions.seq)
+        );
+        PRAGMA user_version=2;
+      `);
+    }
     const result = work(db);
     if (result instanceof Promise) throw new Error("Do not await inside a meeting transaction.");
     db.exec("COMMIT");

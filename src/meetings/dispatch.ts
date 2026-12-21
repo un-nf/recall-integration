@@ -2,22 +2,32 @@
 import { randomUUID } from "node:crypto";
 import { getRecallConfig, liveRecordingConfig } from "../config.ts";
 import { createBot, getBot, isUuid, parseMeetingUrl } from "../recall/bots.ts";
+import { automaticLeave, checkCapacity, releaseBot } from "./limits.ts";
 import { RecallHttpError } from "../recall/client.ts";
-import { hash, instant, latest, replayWindow, selectBot, transaction, withRoomLock, type Session } from "./store.ts";
+import { hasDeparted } from "./operations.ts";
+import { hash, latest, replayWindow, selectBot, transaction, withRoomLock, type Session } from "./store.ts";
 
 export interface MeetingRequest {
+  /** Derive these from the authenticated account. Never trust IDs posted by a browser. */
   customerId: string;
+  actorId?: string;
   assistantId: string;
   meetingUrl: string;
   /** Host-issued occurrence UUID, stable across joins. Omit for an ad hoc call. */
   meetingId?: string;
   /** Supply the same session UUID to replay a specific join after it has ended. */
   sessionId?: string;
+  /** Set only for an explicit continuation of the latest known appointment.
+   * For a recurring series, issue a fresh meetingId for EACH calendar occurrence.
+   * Reuse the occurrence ID on rejoin, changing only the sessionId. Never use
+   * the calendar series ID or a time gap to guess that two calls are one.
+   */
   rejoinOnly?: boolean;
 }
 
-const ended = new Set(["call_ended", "done", "fatal", "media_expired"]);
-
+// Customize only for platforms with a documented, stable room identifier.
+// Changing these rules changes the storage key. Migrate active reservations
+// before deploying new rules or an old room could be treated as unoccupied.
 function roomIdentity(url: URL): string {
   // These platforms put the room ID in the path. Admission and account
   // parameters can differ between people joining the same room.
@@ -36,8 +46,11 @@ function roomIdentity(url: URL): string {
   return url.href;
 }
 
+// Replace this adapter with your host's authenticated account model. Use the
+// same assistant ID for reps sharing a coach. A different assistant ID authorizes
+// an independent bot in the room and consumes its own capacity.
 export function demoRequest(meetingUrl: string): MeetingRequest {
-  return { customerId: "demo-customer", assistantId: "sales-coach", meetingUrl };
+  return { customerId: "demo-customer", actorId: "demo-user", assistantId: "sales-coach", meetingUrl };
 }
 
 export function roomScope(request: MeetingRequest) {
@@ -45,6 +58,8 @@ export function roomScope(request: MeetingRequest) {
   const { customerId, assistantId, meetingUrl } = request;
   if (typeof customerId !== "string" || !customerId.trim() ||
       typeof assistantId !== "string" || !assistantId.trim()) throw new Error("Customer and assistant IDs are required.");
+  // Keep actorId OUT of this key. Two colleagues asking for the same assistant
+  // share one bot. Its first requester owns the reservation for quota purposes.
   return hash([region, customerId.trim(), assistantId.trim(), roomIdentity(parseMeetingUrl(meetingUrl))]);
 }
 
@@ -53,8 +68,9 @@ function plan(request: MeetingRequest) {
   const recordingConfig = liveRecordingConfig();
   const botName = "Recall Test Recorder";
   const recoverable = Number(process.env.RECALL_AUTO_RECOVERY === "true");
-  const fingerprint = hash([meetingUrl, recordingConfig, botName, recoverable, getRecallConfig().apiKey]);
-  return { meetingUrl, recordingConfig, botName, recoverable, fingerprint };
+  const leave = automaticLeave();
+  const fingerprint = hash([meetingUrl, recordingConfig, botName, recoverable, getRecallConfig().apiKey, leave]);
+  return { meetingUrl, recordingConfig, botName, recoverable, leave, fingerprint };
 }
 
 function result(row: Session, reused: boolean) {
@@ -102,16 +118,13 @@ export async function dispatchBot(directory: string, request: MeetingRequest, se
         return result(current, true);
       }
       const bot = await getBot(current.botId);
-      const terminal = bot.status_changes.filter(c => ended.has(c.code));
-      const lastEnd = terminal.reduce((end, c) => Math.max(end, instant(c.created_at)), -Infinity);
-      const conflicting = bot.status_changes.some(c => ["joining_call", "in_waiting_room", "in_call_recording",
-        "in_call_not_recording"].includes(c.code) && instant(c.created_at) > lastEnd);
-      if (!terminal.length || conflicting) {
+      if (!hasDeparted(bot.status_changes)) {
         if (meetingId && meetingId !== current.meetingId) throw new Error("Another meeting is active in this room.");
         if (sessionId && sessionId !== current.sessionId) throw new Error("Another session is active in this room.");
         if (selectForCli) transaction(directory, db => selectBot(db, current.botId!));
         return result(current, true);
       }
+      transaction(directory, db => releaseBot(db, bot.id));
     } else if (current && current.phase !== "rejected") {
       if ((meetingId && current.meetingId !== meetingId) || (sessionId && current.sessionId !== sessionId)) {
         throw new Error("Another create is unresolved. Check meeting:status.");
@@ -123,6 +136,9 @@ export async function dispatchBot(directory: string, request: MeetingRequest, se
       }
       return send(directory, current, cfg, selectForCli);
     }
+    // We reach this point only after ruling out an active or ambiguous join.
+    // Omit meetingId for a fresh ad hoc appointment. Use rejoinOnly with the
+    // existing meeting ID when a bot left during the same conversation.
     return startSession(directory, scope, request, selectForCli);
   });
 }
@@ -143,10 +159,15 @@ export async function startSession(directory: string, scope: string, request: Me
         db.prepare("SELECT 1 FROM control WHERE botId=?").get(previous.botId) === undefined)) {
       throw new Error("Recovery is no longer current.");
     }
+    // Manual joins, rejoins and automatic replacements share this one admission point.
+    // Do not separate the count and insert into different transactions.
+    const now = Date.now();
+    if (previous?.botId) releaseBot(db, previous.botId);
+    const owner = checkCapacity(db, request, now);
     db.prepare(`INSERT INTO sessions(scope,meetingId,sessionId,operationKey,startedAt,replacements,
-      recoverable,fingerprint,live,phase) VALUES (?,?,?,?,?,?,?,?,?,'pending')`).run(
-      scope, meeting, session, randomUUID(), Date.now(), previous ? previous.replacements + 1 : 0,
-      cfg.recoverable, cfg.fingerprint, Number(!!cfg.recordingConfig));
+      recoverable,fingerprint,live,customerKey,actorKey,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending')`).run(
+      scope, meeting, session, randomUUID(), now, previous ? previous.replacements + 1 : 0,
+      cfg.recoverable, cfg.fingerprint, Number(!!cfg.recordingConfig), owner.customerKey, owner.actorKey);
     return latest(db, scope)!;
   });
   return send(directory, entry, cfg, selectForCli, previous?.botId, true);
@@ -164,7 +185,7 @@ async function send(directory: string, row: Session, cfg: ReturnType<typeof plan
   if (row.retryAt && row.retryAt > Date.now()) throw new Error("Retry-After is still in effect. Check meeting:status.");
   const bot = await createBot({
     meetingUrl: cfg.meetingUrl, recordingConfig: cfg.recordingConfig, botName: cfg.botName,
-    idempotencyKey: row.operationKey, metadata: { meeting_id: row.meetingId, session_id: row.sessionId },
+    automaticLeave: cfg.leave, idempotencyKey: row.operationKey, metadata: { meeting_id: row.meetingId, session_id: row.sessionId },
   }).then(created => {
     const association = created.association;
     if (association && (association.meetingId !== row.meetingId ||
@@ -193,6 +214,10 @@ function confirm(directory: string, row: Session, id: string, selectForCli: bool
     const update = db.prepare(`UPDATE sessions SET phase='confirmed',botId=?,issue=NULL,retryAt=NULL
       WHERE sessionId=? AND botId IS NULL`).run(id, row.sessionId);
     if (!update.changes) throw new Error("Session changed before confirmation. Check meeting:status.");
+    // A very short call can end before Create Bot returns or reconciliation runs.
+    if (db.prepare("SELECT 1 FROM events WHERE botId=? AND event IN ('bot.done','bot.fatal','bot.call_ended')").get(id)) {
+      releaseBot(db, id);
+    }
     if (replaceSelected) db.prepare("UPDATE control SET botId=? WHERE botId=?").run(id, replaceSelected);
     else if (selectForCli) selectBot(db, id);
     return result({ ...row, botId: id }, false);

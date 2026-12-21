@@ -4,6 +4,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { getBot } from "../recall/bots.ts";
 import { WebhookError } from "../recall/webhooks.ts";
+import { context, warningTag } from "./logging.ts";
 import type { LiveEvent } from "./events.ts";
 
 export interface Utterance {
@@ -55,8 +56,11 @@ function oneLine(text: string) {
   return stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
 }
 
-function delayLabel(receivedAtMs: number, endSeconds: number | null, startMs?: number) {
-  const lag = startMs !== undefined && endSeconds !== null ? receivedAtMs - startMs - endSeconds * 1000 : NaN;
+function delayMs(receivedAtMs: number, endSeconds: number | null, startMs?: number) {
+  return startMs !== undefined && endSeconds !== null ? receivedAtMs - startMs - endSeconds * 1000 : NaN;
+}
+
+function delayLabel(lag: number) {
   return Number.isFinite(lag) && lag >= 0 ? `~${Math.round(lag)} ms` : "timing unavailable";
 }
 
@@ -67,7 +71,7 @@ export function formatUtterance(line: Utterance, recordingStartMs?: number | "pe
   const name = oneLine(line.speakerName ?? "") || "Speaker";
   const speaker = line.speakerId === null ? name : `${name} (#${line.speakerId})`;
   const timing = recordingStartMs === "pending" ? "timing pending"
-    : delayLabel(line.receivedAtMs, line.endSeconds, recordingStartMs);
+    : delayLabel(delayMs(line.receivedAtMs, line.endSeconds, recordingStartMs));
   return `[${time}] ${speaker}  |  ${oneLine(line.text)}  |  ${timing}`;
 }
 
@@ -83,22 +87,24 @@ export function createLiveDisplay(lookup = recordingStart, print: (line: string)
   const starts = new Map<string, number | undefined>();
   return (event: LiveEvent) => {
     const { recordingId, botId, utterance } = event;
-    const tag = recordingId.slice(0, 8);
+    const tag = context(event);
     const known = starts.has(recordingId);
     const start = !known && utterance.endSeconds !== null ? "pending" : starts.get(recordingId);
-    print(`[live ${tag}] ${formatUtterance(utterance, start)}`);
+    const { receivedAtMs, endSeconds } = utterance;
+    const warning = warningTag(delayMs(receivedAtMs, endSeconds, starts.get(recordingId)));
+    print(`[LIVE]${warning} ${tag} ${formatUtterance(utterance, start)}`);
     if (known) return;
     if (starts.size >= 64) starts.delete(starts.keys().next().value!);
     starts.set(recordingId, undefined);
-    const { receivedAtMs, endSeconds } = utterance;
     void lookup(botId, recordingId).then(ms => {
       if (!starts.has(recordingId)) return;
       starts.set(recordingId, ms);
       if (endSeconds !== null) {
-        print(`[live ${tag}] First speech delivery | ${delayLabel(receivedAtMs, endSeconds, ms)}`);
+        const lag = delayMs(receivedAtMs, endSeconds, ms);
+        print(`[LIVE]${warningTag(lag)} ${tag} First speech delivery | ${delayLabel(lag)}`);
       }
     }).catch(() => {
-      print(`[live ${tag}] Could not load recording start time. Speech will continue without timing.`);
+      print(`[LIVE] ${tag} Could not load recording start time. Speech will continue without timing.`);
     });
   };
 }

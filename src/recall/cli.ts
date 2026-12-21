@@ -1,4 +1,7 @@
 /** Explicit bot controls. The webhook server can also recover an opted-in failed call. */
+import { setTimeout as wait } from "node:timers/promises";
+import { hasDeparted, operations } from "../meetings/operations.ts";
+import { releaseBot } from "../meetings/limits.ts";
 import { selectedBot, transaction } from "../meetings/store.ts";
 import { meetingStatus } from "../meetings/report.ts";
 import { checkAccess, getBot } from "./bots.ts";
@@ -7,6 +10,16 @@ import { requestLeave } from "../meetings/recovery.ts";
 
 export async function runCommand(args: string[], directory = ".local") {
   const [command, argument] = args;
+  if ((command === "inventory" || command === "watch") && args.length === 1) {
+    // Run one watcher per workspace. Each poll requests the provider's usage
+    // total once and waits a full minute after completion before checking again.
+    for (;;) {
+      const report = await operations(directory);
+      console.log(JSON.stringify(report, null, 2));
+      if (command === "inventory") return;
+      await wait(60_000);
+    }
+  }
   if (command === "reconcile") {
     if (args.length !== 3) throw new Error("Run npm run bot:reconcile -- <session-id> <bot-id>.");
     const result = await reconcileBot(directory, argument, args[2]);
@@ -47,6 +60,8 @@ export async function runCommand(args: string[], directory = ".local") {
       return;
     }
     const bot = await getBot(botId);
+    // An explicit lookup repairs a slot if the server missed the exit webhook.
+    if (hasDeparted(bot.status_changes)) transaction(directory, db => releaseBot(db, bot.id));
     console.log("Recall bot", bot.id);
     if (command === "recordings") {
       if (!bot.recordings?.length) console.log("No recordings returned yet.");
@@ -64,7 +79,7 @@ export async function runCommand(args: string[], directory = ".local") {
     return;
   }
 
-  throw new Error("Use recall:check, meeting:status, bot:create, bot:rejoin, bot:reconcile, bot:get, bot:recordings or bot:leave.");
+  throw new Error("Use bots:status, bots:watch, recall:check, meeting:status, bot:create, bot:rejoin, bot:reconcile, bot:get, bot:recordings or bot:leave.");
 }
 
 if (import.meta.main) {

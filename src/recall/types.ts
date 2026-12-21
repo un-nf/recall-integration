@@ -3,6 +3,12 @@ export interface CreateBotRequest {
   meeting_url: string;
   bot_name?: string;
   metadata?: Record<string, string>;
+  automatic_leave?: {
+    waiting_room_timeout: number;
+    noone_joined_timeout: number;
+    in_call_not_recording_timeout: number;
+    in_call_recording_timeout: number;
+  };
   recording_config?: {
     transcript: {
       provider: { recallai_streaming: { mode: "prioritize_low_latency"; language_code: "en" } };

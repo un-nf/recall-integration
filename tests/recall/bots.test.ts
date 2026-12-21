@@ -23,6 +23,8 @@ const originalFetch = globalThis.fetch;
 beforeEach(() => {
   process.env = { ...originalEnv, RECALL_REGION: "eu-central-1", RECALL_API_KEY: "test-key" };
   delete process.env.RECALL_TEST_MEETING_URL;
+  // Ignore local operator limits so these fixtures are deterministic on a configured workstation.
+  for (const name of Object.keys(process.env)) if (name.startsWith("BOT_")) delete process.env[name];
   delete process.env.RECALL_LIVE_TRANSCRIPTION;
   globalThis.fetch = async () => { throw new Error("Unexpected network call"); };
 });
@@ -32,6 +34,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+// Invalid regions and malformed credentials must fail before fetch. The host allowlist keeps credentials confined to the configured Recall region.
 test("invalid configuration fails before connecting", async t => {
   const fetch = t.mock.method(globalThis, "fetch");
   for (const region of ["", "us-west-2.example.test", "invalid"]) {
@@ -46,6 +49,7 @@ test("invalid configuration fails before connecting", async t => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+// Inspect the actual wire request produced by the adapter. Assert the regional URL, token header, translated JSON, redirect policy and timeout, then verify the returned status history.
 test("create and retrieve use regional URLs, authenticated JSON and the returned UUID", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
     init.method === "POST"
@@ -75,6 +79,7 @@ test("create and retrieve use regional URLs, authenticated JSON and the returned
   }
 });
 
+// Invalid URLs, oversized fields and malformed IDs should fail locally. Passing an ID must never let a caller change the requested resource path.
 test("reject malformed meeting inputs and paths locally", async t => {
   const fetch = t.mock.method(globalThis, "fetch");
   for (const url of ["", "not a link", "http://example.test", "https://user:pass@example.test"]) {
@@ -88,6 +93,7 @@ test("reject malformed meeting inputs and paths locally", async t => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+// The diagnostic command intentionally discards the List Bots response. Confirm it uses a single GET so a setup check cannot dispatch a paid recording bot.
 test("the access check reads only the status and never creates a bot", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response("private data"));
   assert.equal(await checkAccess(), 200);
@@ -95,6 +101,7 @@ test("the access check reads only the status and never creates a bot", async t =
   assert.equal(fetch.mock.calls[0].arguments[0], "https://eu-central-1.recall.ai/api/v1/bot/");
 });
 
+// Put a private invitation in every simulated error body. Operators need a useful HTTP status, but provider text must never leak into logs or CLI output.
 test("HTTP failures expose a status and safe advice without echoing the body", async t => {
   for (const status of [400, 401, 403, 404, 429, 503]) {
     t.mock.method(globalThis, "fetch", async () => new Response(meetingUrl, { status }));
@@ -108,6 +115,7 @@ test("HTTP failures expose a status and safe advice without echoing the body", a
   }
 });
 
+// Drop every connection and then simulate a timeout. There are two independent logical creates, each with a bounded retry budget and one private key shared by its attempts.
 test("network failures stop after three attempts per operation and keep the same key", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error(meetingUrl); });
   await assert.rejects(createBot({ meetingUrl }), /Check connectivity/);
@@ -122,6 +130,7 @@ test("network failures stop after three attempts per operation and keep the same
   assert.deepEqual(keys, [keys[0], keys[0], keys[0], keys[3], keys[3], keys[3]]);
 });
 
+// Model a lost response followed by Recall's specific in-progress conflict. Compare every attempt byte for byte so changes to defaults cannot turn a retry into a different request.
 test("a lost response and an in-progress conflict replay one logical create", async t => {
   const calls: RequestInit[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
@@ -141,6 +150,7 @@ test("a lost response and an in-progress conflict replay one logical create", as
   }
 });
 
+// These responses require a correction, investigation or a longer wait. Check the number of HTTP calls so a generic retry loop cannot silently hammer the provider.
 test("permanent errors, ordinary conflicts and long retry delays stop immediately", async t => {
   for (const status of [400, 401, 409, 429, 500, 507]) {
     const fetch = t.mock.method(globalThis, "fetch", async () =>
@@ -150,6 +160,7 @@ test("permanent errors, ordinary conflicts and long retry delays stop immediatel
   }
 });
 
+// Two recording segments can expose different media. The CLI should report availability and timestamps while discarding signed links that would grant access to the media.
 test("recordings expose availability for each segment without leaking private links", async t => {
   const log = t.mock.method(console, "log", () => {});
   const media = { data: { download_url: "https://example.test/private?signature=secret" } };
@@ -167,6 +178,7 @@ test("recordings expose availability for each segment without leaking private li
   assert.doesNotMatch(JSON.stringify([bot, log.mock.calls]), /secret|private/);
 });
 
+// Treat provider JSON as untrusted input. Even a valid-looking response for the wrong UUID must be rejected before it can affect a customer's meeting.
 test("invalid JSON, mismatched IDs and malformed histories fail explicitly", async t => {
   t.mock.method(globalThis, "fetch", async () => new Response("not JSON"));
   await assert.rejects(getBot(id), /JSON/);
@@ -176,6 +188,7 @@ test("invalid JSON, mismatched IDs and malformed histories fail explicitly", asy
   }
 });
 
+// Leave accepts an empty successful response. Verify the exact target because sending this request to the wrong bot would interrupt a different meeting.
 test("leave targets the explicit bot, accepts an empty response and reports HTTP failures", async t => {
   t.mock.method(console, "log", () => {});
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
@@ -191,6 +204,7 @@ test("leave targets the explicit bot, accepts an empty response and reports HTTP
   await assert.rejects(leaveBot(id), /HTTP 400/);
 });
 
+// Simulate a CLI restart after a server error and then move the stored reservation outside the safety window. Replays must preserve their key and eventually stop without a fresh POST.
 test("a restarted CLI keeps pending keys and refuses to replay stale operations", async t => {
   const directory = await mkdtemp(join(tmpdir(), "recall-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -210,6 +224,7 @@ test("a restarted CLI keeps pending keys and refuses to replay stale operations"
   assert.equal(fetch.mock.callCount(), 2);
 });
 
+// Exercise the operator workflow from an empty state through create, lookup and leave. Verify the local selection survives command boundaries without disclosing the API key or invitation.
 test("the CLI saves the ID and reopens the same bot without creating another", async t => {
   const directory = await mkdtemp(join(tmpdir(), "recall-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -4,6 +4,8 @@
 import { createHash } from "node:crypto";
 import { hash, markStopped, statusIdentity, transaction } from "./store.ts";
 import { readUtterance, type Utterance } from "./transcript.ts";
+import { supersededBy, type StatusFact } from "./lifecycle.ts";
+import { releaseBot } from "./limits.ts";
 import { isUuid, validTimestamp } from "../recall/bots.ts";
 import { WebhookError, type Channel } from "../recall/webhooks.ts";
 
@@ -57,6 +59,9 @@ export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date
   const details = object(data.data);
   const botId = resourceId(data.bot);
   if (live) {
+    // Future coaching belongs after verification and successful deduplication.
+    // A finalized speech event can be a fragment. Never infer participant roles
+    // from its display name or merge fragments across bot sessions by name.
     if (!Array.isArray(details.words)) throw new WebhookError(400);
     return {
       channel: "live", event, botId, recordingId: resourceId(data.recording),
@@ -78,10 +83,21 @@ export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date
   };
 }
 
-// Dedupe both the delivery and the logical event. For speech without stable
-// timing, only a repeated delivery ID is safe to collapse.
+export interface DeliveryResult {
+  duplicate: boolean;
+  supersededBy?: string;
+}
+
+// Boolean convenience for consumers interested only in first deliveries.
 export function recordDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent,
     receivedAt = Date.now()) {
+  return !saveDelivery(directory, deliveryId, event, receivedAt).duplicate;
+}
+
+// Dedupe both the delivery and the logical event. For speech without stable
+// timing, only a repeated delivery ID is safe to collapse.
+export function saveDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent,
+    receivedAt = Date.now()): DeliveryResult {
   const digest = createHash("sha256").update(deliveryId).digest("hex");
   const { botId, recordingId, transcriptId } = event;
   let identity = digest;
@@ -93,7 +109,9 @@ export function recordDelivery(directory: string, deliveryId: string, event: Sta
     }
   }
   return transaction(directory, db => {
-    if (!db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(digest, identity).changes) return false;
+    if (!db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(digest, identity).changes) {
+      return { duplicate: true };
+    }
     if ((recordingId && db.prepare("SELECT 1 FROM events WHERE recordingId=? AND botId<>? LIMIT 1")
           .get(recordingId, botId)) ||
         (transcriptId && db.prepare("SELECT 1 FROM events WHERE transcriptId=? AND recordingId<>? LIMIT 1")
@@ -105,9 +123,18 @@ export function recordDelivery(directory: string, deliveryId: string, event: Sta
       transcriptId,wordCount) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(identity) DO NOTHING`).run(
       identity, botId, event.event, status?.updatedAt ?? null, receivedAt, status?.subCode ?? null,
       recordingId ?? null, transcriptId ?? null, event.channel === "live" ? event.wordCount : null);
+    if (!saved.changes) return { duplicate: true };
+    if (["bot.call_ended", "bot.done", "bot.fatal"].includes(event.event)) releaseBot(db, botId);
     if (event.event === "bot.call_ended" || event.event === "bot.recording_permission_denied") {
       markStopped(db, botId);
     }
-    return !!saved.changes;
+    if (!status) return { duplicate: false };
+
+    // Classify against the same committed history as the insert. IS also
+    // matches NULL, so a bot never competes with its own media resources.
+    const prior = db.prepare(`SELECT event,updatedAt FROM events WHERE botId=? AND updatedAt IS NOT NULL
+      AND recordingId IS ? AND transcriptId IS ? AND identity<>?`)
+      .all(botId, recordingId ?? null, transcriptId ?? null, identity) as unknown as StatusFact[];
+    return { duplicate: false, supersededBy: supersededBy(status, prior) };
   });
 }

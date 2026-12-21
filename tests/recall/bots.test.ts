@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { afterEach, beforeEach } from "node:test";
+import { getRecallConfig } from "../../src/config.ts";
+import { checkAccess, createBot, getBot, leaveBot } from "../../src/recall/bots.ts";
+import { runCommand } from "../../src/recall/cli.ts";
+import { RecallHttpError } from "../../src/recall/client.ts";
+
+const id = "0bd42fcb-caf8-4a22-a61d-000000000001";
+const meetingUrl = "https://meeting.example.test/room?token=private";
+const created = { id, status_changes: [] };
+const history = [
+  { code: "joining_call", created_at: "2026-12-21T10:00:00Z", sub_code: null },
+  { code: "fatal", created_at: "2026-12-21T10:00:12Z", sub_code: "meeting_not_found" },
+];
+
+// Never load .env or allow an unmocked request, even on a configured workstation.
+const originalEnv = process.env;
+const originalFetch = globalThis.fetch;
+beforeEach(() => {
+  process.env = { ...originalEnv, RECALL_REGION: "eu-central-1", RECALL_API_KEY: "test-key" };
+  delete process.env.RECALL_TEST_MEETING_URL;
+  globalThis.fetch = async () => { throw new Error("Unexpected network call"); };
+});
+
+afterEach(() => {
+  process.env = originalEnv;
+  globalThis.fetch = originalFetch;
+});
+
+test("invalid configuration fails before connecting", async t => {
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const region of ["", "us-west-2.example.test", "invalid"]) {
+    assert.throws(() => getRecallConfig({ RECALL_REGION: region }), /RECALL_REGION/);
+  }
+  for (const key of ["", "   ", "Token test-key", "bad\r\nheader"]) {
+    process.env.RECALL_API_KEY = key;
+    await assert.rejects(getBot(id), /RECALL_API_KEY/);
+  }
+  delete process.env.RECALL_API_KEY;
+  await assert.rejects(getBot(id), /RECALL_API_KEY/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("create and retrieve use regional URLs, authenticated JSON and the returned UUID", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
+    init.method === "POST"
+      ? Response.json(created, { status: 201 })
+      : Response.json({ id, status_changes: history, meeting_url: meetingUrl }));
+  const metadata = { meeting_id: "meeting_001" };
+  const bot = await createBot({ meetingUrl, botName: "Test Recorder", metadata });
+  assert.deepEqual(bot, created);
+  assert.deepEqual(await getBot(bot.id), { id, status_changes: history });
+
+  const [post, get] = fetch.mock.calls.map(call => call.arguments);
+  assert.ok(post[1] && get[1]);
+  assert.equal(post[0], "https://eu-central-1.recall.ai/api/v1/bot/");
+  assert.equal(post[1].method, "POST");
+  assert.equal(new Headers(post[1].headers).get("content-type"), "application/json");
+  assert.deepEqual(JSON.parse(String(post[1].body)), {
+    meeting_url: meetingUrl, bot_name: "Test Recorder", metadata,
+  });
+  assert.equal(get[0], `https://eu-central-1.recall.ai/api/v1/bot/${id}/`);
+  assert.equal(get[1].method, "GET");
+  assert.equal(get[1].body, undefined);
+  for (const [, options] of [post, get]) {
+    assert.ok(options);
+    assert.equal(new Headers(options.headers).get("authorization"), "Token test-key");
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal instanceof AbortSignal);
+  }
+});
+
+test("reject malformed meeting inputs and paths locally", async t => {
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const url of ["", "not a link", "http://example.test", "https://user:pass@example.test"]) {
+    await assert.rejects(createBot({ meetingUrl: url }), /HTTPS meeting URL/);
+  }
+  await assert.rejects(createBot({ meetingUrl, botName: " " }), /bot name/);
+  await assert.rejects(createBot({ meetingUrl, botName: "a".repeat(101) }), /bot name/);
+  await assert.rejects(createBot({ meetingUrl, metadata: { key: "x".repeat(501) } }), /metadata/);
+  await assert.rejects(getBot("../recording"), /UUID/);
+  await assert.rejects(leaveBot("../recording"), /UUID/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("the access check reads only the status and never creates a bot", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("private data"));
+  assert.equal(await checkAccess(), 200);
+  assert.equal(fetch.mock.calls[0].arguments[1]?.method, "GET");
+  assert.equal(fetch.mock.calls[0].arguments[0], "https://eu-central-1.recall.ai/api/v1/bot/");
+});
+
+test("HTTP failures expose a status and safe advice without echoing the body", async t => {
+  for (const status of [400, 401, 403, 404, 429, 503]) {
+    t.mock.method(globalThis, "fetch", async () => new Response(meetingUrl, { status }));
+    await assert.rejects(getBot(id), (error: unknown) => {
+      assert.ok(error instanceof RecallHttpError);
+      assert.equal(error.status, status);
+      assert.ok(!error.message.includes("private"));
+      assert.match(error.message, new RegExp(`HTTP ${status}`));
+      return true;
+    });
+  }
+});
+
+test("timeouts and network errors never retry a create or echo private details", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error(meetingUrl); });
+  await assert.rejects(createBot({ meetingUrl }), /Check connectivity/);
+  const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
+  await assert.rejects(createBot({ meetingUrl }), /timed out/);
+  assert.equal(timeout.mock.calls[0].arguments[0], 10_000);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("invalid JSON, mismatched IDs and malformed histories fail explicitly", async t => {
+  t.mock.method(globalThis, "fetch", async () => new Response("not JSON"));
+  await assert.rejects(getBot(id), /JSON/);
+  for (const value of [null, "text", [], {}, { id, status_changes: [null] }, { ...created, id: id.replace(/1$/, "2") }, { id }, { id, status_changes: [{}] }]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json(value));
+    await assert.rejects(getBot(id), /Recall returned/);
+  }
+});
+
+test("leave targets the explicit bot, accepts an empty response and reports HTTP failures", async t => {
+  t.mock.method(console, "log", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+  await runCommand(["leave", id]);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, `https://eu-central-1.recall.ai/api/v1/bot/${id}/leave_call/`);
+  assert.equal(options?.method, "POST");
+  assert.equal(new Headers(options?.headers).get("authorization"), "Token test-key");
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 400 }));
+  await assert.rejects(leaveBot(id), /HTTP 400/);
+});
+
+test("the CLI saves only the ID and reopens the same bot without creating another", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "recall-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const log = t.mock.method(console, "log", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) =>
+    options.method === "POST" ? Response.json(created, { status: 201 }) : Response.json({ id, status_changes: history }));
+  await assert.rejects(runCommand(["get"], directory), /saved bot ID/);
+  await assert.rejects(runCommand(["leave"], directory), /saved bot ID/);
+  await assert.rejects(runCommand(["create"], directory), /RECALL_TEST_MEETING_URL/);
+  process.env.RECALL_TEST_MEETING_URL = meetingUrl;
+  await runCommand(["create"], directory);
+  assert.equal(await readFile(join(directory, "last-bot-id"), "utf8"), id);
+  await runCommand(["get"], directory);
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[1]?.method), ["POST", "GET"]);
+  await runCommand(["leave"], directory);
+  assert.equal(fetch.mock.calls[2].arguments[0], `https://eu-central-1.recall.ai/api/v1/bot/${id}/leave_call/`);
+  assert.equal(await readFile(join(directory, "last-bot-id"), "utf8"), id);
+  const output = log.mock.calls.map(call => call.arguments.join(" ")).join("\n");
+  assert.match(output, /joining_call[\s\S]*fatal  meeting_not_found/);
+  assert.doesNotMatch(output, /private|test-key/);
+});

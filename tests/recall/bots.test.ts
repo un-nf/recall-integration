@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { getRecallConfig } from "../../src/config.ts";
 import { checkAccess, createBot, getBot, leaveBot } from "../../src/recall/bots.ts";
+import { transaction, selectedBot } from "../../src/meetings/store.ts";
 import { runCommand } from "../../src/recall/cli.ts";
 import { RecallHttpError } from "../../src/recall/client.ts";
 
@@ -178,7 +179,9 @@ test("invalid JSON, mismatched IDs and malformed histories fail explicitly", asy
 test("leave targets the explicit bot, accepts an empty response and reports HTTP failures", async t => {
   t.mock.method(console, "log", () => {});
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
-  await runCommand(["leave", id]);
+  const directory = await mkdtemp(join(tmpdir(), "recall-leave-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await runCommand(["leave", id], directory);
   assert.equal(fetch.mock.callCount(), 1);
   const [url, options] = fetch.mock.calls[0].arguments;
   assert.equal(url, `https://eu-central-1.recall.ai/api/v1/bot/${id}/leave_call/`);
@@ -198,11 +201,11 @@ test("a restarted CLI keeps pending keys and refuses to replay stale operations"
   const keys = fetch.mock.calls.map(call => new Headers(call.arguments[1]?.headers).get("idempotency-key"));
   assert.ok(keys[0]);
   assert.equal(keys[0], keys[1]);
-  const folder = join(directory, "calls");
-  const path = join(folder, (await readdir(folder))[0], "1.json");
-  const raw = await readFile(path, "utf8");
-  assert.doesNotMatch(raw, /private|test-key/);
-  await writeFile(path, JSON.stringify({ key: keys[0], startedAt: Date.now() - 3600_000 }));
+  transaction(directory, db => {
+    const raw = JSON.stringify(db.prepare("SELECT * FROM sessions").get());
+    assert.doesNotMatch(raw, /private|test-key/);
+    db.prepare("UPDATE sessions SET startedAt=?").run(Date.now() - 3600_000);
+  });
   await assert.rejects(runCommand(["create"], directory), /safe retry window/);
   assert.equal(fetch.mock.callCount(), 2);
 });
@@ -218,12 +221,12 @@ test("the CLI saves the ID and reopens the same bot without creating another", a
   await assert.rejects(runCommand(["create"], directory), /RECALL_TEST_MEETING_URL/);
   process.env.RECALL_TEST_MEETING_URL = meetingUrl;
   await runCommand(["create"], directory);
-  assert.equal(await readFile(join(directory, "last-bot-id"), "utf8"), id);
+  assert.equal(transaction(directory, selectedBot), id);
   await runCommand(["get"], directory);
   assert.deepEqual(fetch.mock.calls.map(call => call.arguments[1]?.method), ["POST", "GET"]);
   await runCommand(["leave"], directory);
   assert.equal(fetch.mock.calls[2].arguments[0], `https://eu-central-1.recall.ai/api/v1/bot/${id}/leave_call/`);
-  assert.equal(await readFile(join(directory, "last-bot-id"), "utf8"), id);
+  assert.equal(transaction(directory, selectedBot), id);
   const output = log.mock.calls.map(call => call.arguments.join(" ")).join("\n");
   assert.match(output, /joining_call[\s\S]*fatal  meeting_not_found/);
   assert.doesNotMatch(output, /private|test-key/);

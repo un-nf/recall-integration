@@ -2,10 +2,9 @@
  * Preserve only the fields needed for dispatch and delivery diagnostics.
  */
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { hash, markStopped, statusIdentity, transaction } from "./store.ts";
 import { readUtterance, type Utterance } from "./transcript.ts";
-import { isUuid } from "../recall/bots.ts";
+import { isUuid, validTimestamp } from "../recall/bots.ts";
 import { WebhookError, type Channel } from "../recall/webhooks.ts";
 
 export interface StatusEvent {
@@ -68,7 +67,7 @@ export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date
 
   const { updated_at, sub_code } = details;
   if (details.code !== event.split(".")[1] || typeof updated_at !== "string" ||
-      !Number.isFinite(Date.parse(updated_at)) ||
+      !validTimestamp(updated_at) ||
       (sub_code != null && (typeof sub_code !== "string" || !/^[\w.-]{1,150}$/.test(sub_code)))) {
     throw new WebhookError(400);
   }
@@ -79,21 +78,36 @@ export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date
   };
 }
 
-// The unique delivery ID survives retries. Never use an untrusted header as a path.
-export async function recordDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent) {
+// Dedupe both the delivery and the logical event. For speech without stable
+// timing, only a repeated delivery ID is safe to collapse.
+export function recordDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent,
+    receivedAt = Date.now()) {
   const digest = createHash("sha256").update(deliveryId).digest("hex");
-  const folder = join(directory, "events", event.botId, event.channel);
-  // Only these live fields may reach disk, even if we add more speaker attributes later.
-  const summary = event.channel === "live" ? {
-    channel: event.channel, event: event.event, botId: event.botId,
-    recordingId: event.recordingId, transcriptId: event.transcriptId, wordCount: event.wordCount,
-  } : event;
-  await mkdir(folder, { recursive: true });
-  try {
-    await writeFile(join(folder, digest + ".json"), JSON.stringify(summary), { flag: "wx", mode: 0o600 });
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
+  const { botId, recordingId, transcriptId } = event;
+  let identity = digest;
+  if (event.channel === "dashboard") identity = statusIdentity(event);
+  else {
+    const { startSeconds, endSeconds, speakerId, text } = event.utterance;
+    if (startSeconds !== null && endSeconds !== null && speakerId !== null && endSeconds > startSeconds) {
+      identity = hash([botId, recordingId, transcriptId, speakerId, startSeconds, endSeconds, text]);
+    }
   }
+  return transaction(directory, db => {
+    if (!db.prepare("INSERT OR IGNORE INTO deliveries VALUES(?,?)").run(digest, identity).changes) return false;
+    if ((recordingId && db.prepare("SELECT 1 FROM events WHERE recordingId=? AND botId<>? LIMIT 1")
+          .get(recordingId, botId)) ||
+        (transcriptId && db.prepare("SELECT 1 FROM events WHERE transcriptId=? AND recordingId<>? LIMIT 1")
+          .get(transcriptId, recordingId!))) {
+      throw new WebhookError(422);
+    }
+    const status = event.channel === "dashboard" ? event : undefined;
+    const saved = db.prepare(`INSERT INTO events(identity,botId,event,updatedAt,receivedAt,subCode,recordingId,
+      transcriptId,wordCount) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(identity) DO NOTHING`).run(
+      identity, botId, event.event, status?.updatedAt ?? null, receivedAt, status?.subCode ?? null,
+      recordingId ?? null, transcriptId ?? null, event.channel === "live" ? event.wordCount : null);
+    if (event.event === "bot.call_ended" || event.event === "bot.recording_permission_denied") {
+      markStopped(db, botId);
+    }
+    return !!saved.changes;
+  });
 }

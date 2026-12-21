@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { beforeEach, afterEach } from "node:test";
+import { transaction, selectedBot } from "../../src/meetings/store.ts";
 import { runCommand } from "../../src/recall/cli.ts";
-import { recoverBot, stopRecovery } from "../../src/meetings/recovery.ts";
+import { recoverBot, stopRecovery, requestLeave } from "../../src/meetings/recovery.ts";
 import type { StatusEvent } from "../../src/meetings/events.ts";
 import type { CreateBotRequest } from "../../src/recall/types.ts";
 
@@ -47,7 +48,7 @@ afterEach(async () => {
 
 async function failure(): Promise<StatusEvent> {
   return {
-    botId: await readFile(join(directory, "last-bot-id"), "utf8"),
+    botId: transaction(directory, selectedBot),
     event: "bot.fatal", channel: "dashboard", subCode: reason, updatedAt: new Date().toISOString(),
   };
 }
@@ -116,4 +117,33 @@ test("the live option requires a secure origin and subscribes only to final spee
   }]);
   assert.equal(config.transcript.provider.recallai_streaming.mode, "prioritize_low_latency");
   assert.doesNotMatch(JSON.stringify(config), /test-key|whsec_|transcript.done|bot.done/);
+});
+
+test("a default leave follows a replacement already in flight without targeting another call", async () => {
+  await runCommand(["create"], directory);
+  const original = await failure();
+  const replacement = randomUUID();
+  const mock = globalThis.fetch;
+  const posted = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const left: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/leave_call/")) {
+      left.push(String(url).split("/").at(-3)!);
+      return new Response(null, { status: 200 });
+    }
+    if (init?.method === "POST") {
+      posted.resolve();
+      await finish.promise;
+      return Response.json({ id: replacement, status_changes: [] });
+    }
+    return mock(url, init);
+  };
+  const recovery = recoverBot(directory, original, pause);
+  await posted.promise;
+  const leave = requestLeave(directory, original.botId, true);
+  finish.resolve();
+  assert.equal(await recovery, replacement);
+  assert.equal(await leave, replacement);
+  assert.deepEqual(left, [replacement]);
 });

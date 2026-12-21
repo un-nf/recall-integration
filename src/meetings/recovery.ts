@@ -1,12 +1,9 @@
-/** Only a fresh, confirmed platform failure can replace the current demo bot.
- * A webhook supplies evidence, never a URL or credentials for the replacement.
- */
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+/** A webhook supplies evidence, never a URL or credentials for a replacement. */
+import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
-import { getBot, isUuid } from "../recall/bots.ts";
-import { demoRequest, latestAttempt, readOperation, roomFolder, startAttempt } from "./dispatch.ts";
+import { getBot, isUuid, leaveBot } from "../recall/bots.ts";
+import { demoRequest, roomScope, startSession } from "./dispatch.ts";
+import { hash, instant, latest, markStopped, transaction, withRoomLock } from "./store.ts";
 import type { StatusEvent } from "./events.ts";
 
 const transient = new Set([
@@ -18,47 +15,91 @@ const recovering = new Set<string>();
 
 export async function stopRecovery(directory: string, botId: string) {
   if (!isUuid(botId)) throw new Error("Provide a valid Recall bot UUID.");
-  const folder = join(directory, "stopped");
-  await mkdir(folder, { recursive: true });
-  await writeFile(join(folder, botId.toLowerCase()), "", { mode: 0o600 });
+  transaction(directory, db => markStopped(db, botId.toLowerCase()));
+}
+
+// Persist stop intent first, even when the network is unavailable. Replays share a leave key.
+export async function requestLeave(directory: string, botId: string, followRecovery = false) {
+  let id = botId.toLowerCase();
+  await stopRecovery(directory, id);
+  const source = transaction(directory, db =>
+    db.prepare("SELECT scope,meetingId,seq FROM sessions WHERE botId=?").get(id));
+  return withRoomLock(directory, source ? String(source.scope) : hash([id]), async () => {
+    const key = transaction(directory, db => {
+      // A leave without an explicit ID follows a racing automatic replacement,
+      // never an unrelated meeting or a later manual rejoin.
+      if (source && followRecovery) {
+        const newer = db.prepare("SELECT botId,replacements FROM sessions WHERE meetingId=? AND seq>? ORDER BY seq")
+          .all(source.meetingId, source.seq);
+        if (newer.length && newer.every(s => Number(s.replacements) > 0)) {
+          const replacement = newer.at(-1)?.botId;
+          if (!isUuid(replacement)) throw new Error("Replacement unconfirmed. Check meeting:status and Recall Explorer.");
+          id = replacement;
+          markStopped(db, id);
+        }
+      }
+      db.prepare("UPDATE stops SET leaveKey=coalesce(leaveKey,?) WHERE botId=?").run(randomUUID(), id);
+      const stop = db.prepare("SELECT * FROM stops WHERE botId=?").get(id)!;
+      return stop.accepted ? null : String(stop.leaveKey);
+    });
+    if (!key) return id;
+    await leaveBot(id, key);
+    transaction(directory, db => db.prepare("UPDATE stops SET accepted=1 WHERE botId=?").run(id));
+    return id;
+  });
+}
+
+function fresh(timestamp: string) {
+  return Math.abs(Date.now() - Date.parse(timestamp)) <= 120_000;
 }
 
 export async function recoverBot(directory: string, event: StatusEvent, pause = (ms: number) => wait(ms)) {
   const meetingUrl = process.env.RECALL_TEST_MEETING_URL;
   if (process.env.RECALL_AUTO_RECOVERY !== "true" || !meetingUrl || event.event !== "bot.fatal" ||
-      !event.subCode || !transient.has(event.subCode) ||
-      Math.abs(Date.now() - Date.parse(event.updatedAt)) > 120_000) return;
+      !event.subCode || !transient.has(event.subCode) || !fresh(event.updatedAt)) return;
 
-  const folder = roomFolder(directory, demoRequest(meetingUrl));
-  const stopped = join(directory, "stopped", event.botId);
-  if (!existsSync(folder) || existsSync(stopped) || recovering.has(folder)) return;
-  recovering.add(folder);
+  const request = demoRequest(meetingUrl);
+  const scope = roomScope(request);
+  const token = hash([directory, scope, event.botId]);
+  if (recovering.has(token)) return;
+  recovering.add(token);
   try {
-    const current = await latestAttempt(folder);
-    if (current.id !== event.botId) return;
-    const entry = await readOperation(current.path + ".json");
-    if (!entry.recoverable || entry.replacements >= delays.length) return;
+    const current = () => transaction(directory, db => {
+      const row = latest(db, scope);
+      if (row?.botId !== event.botId || !row.recoverable || row.replacements >= delays.length ||
+          db.prepare("SELECT 1 FROM stops WHERE botId=?").get(event.botId) ||
+          !db.prepare("SELECT 1 FROM control WHERE botId=?").get(event.botId)) return;
+      return row;
+    });
+    const entry = current();
+    if (!entry) return;
     await pause(delays[entry.replacements]);
-
-    const lastBot = join(directory, "last-bot-id");
-    const stillCurrent = async () => !existsSync(stopped) &&
-      (await readFile(lastBot, "utf8")).trim() === event.botId &&
-      (await latestAttempt(folder)).id === event.botId;
-    if (!await stillCurrent()) return;
-    const bot = await getBot(event.botId);
-    const fatal = bot.status_changes.findLast(change => change.code === "fatal");
-    if (!fatal || fatal.sub_code !== event.subCode ||
-        Math.abs(Date.now() - Date.parse(fatal.created_at)) > 120_000 ||
-        bot.status_changes.some(change => ["call_ended", "recording_permission_denied"].includes(change.code)) ||
-        !await stillCurrent()) return;
-
-    const next = join(folder, String(current.sequence + 1));
-    const replacement = await startAttempt(next, meetingUrl, entry);
-    if ((await readFile(lastBot, "utf8")).trim() === event.botId) {
-      await writeFile(lastBot, replacement.id, { mode: 0o600 });
-    }
-    return replacement.id;
+    return await withRoomLock(directory, scope, async () => {
+      if (!fresh(event.updatedAt) || !current()) return;
+      const bot = await getBot(event.botId);
+      const fatal = bot.status_changes.filter(c => c.code === "fatal")
+        .sort((a,b) => instant(b.created_at) - instant(a.created_at))[0];
+      if (!fatal || fatal.sub_code !== event.subCode || !fresh(fatal.created_at) || !fresh(event.updatedAt) ||
+          bot.status_changes.some(c => ["call_ended", "recording_permission_denied"].includes(c.code) ||
+            (["joining_call", "in_waiting_room", "in_call_recording", "in_call_not_recording"].includes(c.code) &&
+              instant(c.created_at) > instant(fatal.created_at))) ||
+          !current()) return;
+      const replacement = await startSession(directory, scope, request, true, entry);
+      return replacement.id;
+    });
   } finally {
-    recovering.delete(folder);
+    recovering.delete(token);
   }
+}
+
+// Replay just the recent verified evidence on restart. A completed or superseded
+// session is excluded by the same checks as a new webhook.
+export function recentFailures(directory: string): StatusEvent[] {
+  return transaction(directory, db => db.prepare(`SELECT e.botId,e.updatedAt,e.subCode
+    FROM events e JOIN control c ON e.botId=c.botId
+    WHERE e.event='bot.fatal' AND e.receivedAt>=? ORDER BY e.receivedAt DESC`)
+    .all(Date.now() - 120_000).map(row => ({
+      event: "bot.fatal", channel: "dashboard", botId: String(row.botId),
+      updatedAt: String(row.updatedAt), subCode: String(row.subCode),
+    })));
 }

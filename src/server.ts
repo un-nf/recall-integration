@@ -4,7 +4,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 import { createLiveDisplay } from "./meetings/transcript.ts";
 import { parseEvent, recordDelivery, type LiveEvent, type StatusEvent } from "./meetings/events.ts";
-import { recoverBot, stopRecovery } from "./meetings/recovery.ts";
+import { recoverBot, recentFailures } from "./meetings/recovery.ts";
 import { verifyWebhook, WebhookError } from "./recall/webhooks.ts";
 
 async function readBody(request: IncomingMessage) {
@@ -49,10 +49,7 @@ export function createApp(directory = ".local", onLive?: (event: LiveEvent) => v
         throw new WebhookError(400);
       }
       const event = parseEvent(channel, value, receivedAtMs);
-      if (event?.event === "bot.call_ended" || event?.event === "bot.recording_permission_denied") {
-        await stopRecovery(directory, event.botId);
-      }
-      if (!event || !await recordDelivery(directory, id, event)) {
+      if (!event || !recordDelivery(directory, id, event, receivedAtMs)) {
         response.writeHead(204).end();
         return;
       }
@@ -84,6 +81,11 @@ if (import.meta.main) {
   const port = Number(process.env.PORT ?? 3000);
   const showLive = process.env.RECALL_LIVE_TRANSCRIPTION === "true" && process.stdout.isTTY;
   createApp(".local", showLive ? createLiveDisplay() : undefined).listen(port, "127.0.0.1", () => {
+    if (process.env.RECALL_AUTO_RECOVERY === "true") {
+      for (const event of recentFailures(".local")) {
+        void handleStatus(".local", event).catch(() => console.error("Recovery pending. Check meeting:status."));
+      }
+    }
     console.log(`Health check available at http://127.0.0.1:${port}/health`);
     console.log("Dashboard events: POST /webhooks/recall");
     console.log("Live transcript: POST /webhooks/transcript");

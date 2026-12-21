@@ -47,7 +47,7 @@ test("joining, active, unknown and empty histories all keep the original bot", a
   for (const state of [[], ["joining_call"], ["in_waiting_room"], ["in_call_not_recording"],
     ["in_call_recording"], ["novel_status"]]) {
     statuses = state;
-    assert.deepEqual(await dispatchBot(directory, request), { id: first.id, reused: true });
+    assert.deepEqual(await dispatchBot(directory, request), { ...first, reused: true });
   }
   lookupFailure = true;
   await assert.rejects(dispatchBot(directory, request), /HTTP 503/);

@@ -7,6 +7,14 @@ export function isUuid(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 }
 
+export function validTimestamp(value: string) {
+  // Require a timezone. Date.parse alone accepts dates such as "1" and rolls over February 30.
+  if (!/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value) ||
+      !Number.isFinite(Date.parse(value))) return false;
+  const date = value.slice(0,10);
+  return new Date(date).toISOString().slice(0,10) === date;
+}
+
 export function parseMeetingUrl(meetingUrl: string): URL {
   const url = URL.parse(meetingUrl);
   if (!url || url.protocol !== "https:" || url.username || url.password) {
@@ -30,8 +38,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readStatus(change: unknown): BotStatusChange {
   const { code, created_at, sub_code } = isRecord(change) ? change : {};
-  if (typeof code !== "string" || !code || typeof created_at !== "string" ||
-      !Number.isFinite(Date.parse(created_at)) || (sub_code != null && typeof sub_code !== "string")) {
+  if (typeof code !== "string" || !/^[\w.-]{1,150}$/.test(code) || typeof created_at !== "string" ||
+      !validTimestamp(created_at) || (sub_code != null && (typeof sub_code !== "string" || !/^[\w.-]{1,150}$/.test(sub_code)))) {
     throw new Error("Recall returned an invalid bot status change.");
   }
   return { code, created_at, sub_code: sub_code ?? null };
@@ -52,6 +60,10 @@ async function readBot(response: Response, expectedId?: string): Promise<RecallB
     throw new Error("Recall returned no bot status history.");
   }
   const result: RecallBot = { id: bot.id, status_changes: bot.status_changes.map(readStatus) };
+  if (isRecord(bot.metadata) && isUuid(bot.metadata.meeting_id)) {
+    result.association = { meetingId: bot.metadata.meeting_id.toLowerCase() };
+    if (isUuid(bot.metadata.session_id)) result.association.sessionId = bot.metadata.session_id.toLowerCase();
+  }
   if (bot.recordings !== undefined) {
     if (!Array.isArray(bot.recordings)) throw new Error("Recall returned invalid recordings.");
     result.recordings = bot.recordings.map(readRecording);
@@ -64,7 +76,7 @@ function readRecording(value: unknown): BotRecording {
       !isRecord(value.status) || typeof value.status.code !== "string") {
     throw new Error("Recall returned an invalid recording.");
   }
-  const startedAtMs = typeof value.started_at === "string" ? Date.parse(value.started_at) : NaN;
+  const startedAtMs = typeof value.started_at === "string" && validTimestamp(value.started_at) ? Date.parse(value.started_at) : NaN;
   const media = isRecord(value.media_shortcuts) ? value.media_shortcuts : {};
   return {
     id: value.id,
@@ -114,9 +126,9 @@ export async function getBot(id: string): Promise<RecallBot> {
   return readBot(await requestRecall("GET", botPath(id)), id);
 }
 
-export async function leaveBot(id: string): Promise<void> {
+export async function leaveBot(id: string, key: string = randomUUID()): Promise<void> {
   // Recall acknowledges the POST without returning a bot to parse.
-  const response = await requestRecall("POST", `${botPath(id)}leave_call/`, {});
+  const response = await requestRecall("POST", `${botPath(id)}leave_call/`, {}, key);
   await response.body?.cancel();
 }
 

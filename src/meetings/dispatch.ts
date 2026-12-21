@@ -1,22 +1,22 @@
-/**
- * A room can host many calls over time. Within one customer, only one instance
- * of a given assistant should be joining or recording in that room at a time.
- */
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+/** A room is reusable. One occurrence can own several bot sessions. */
+import { randomUUID } from "node:crypto";
 import { getRecallConfig, liveRecordingConfig } from "../config.ts";
 import { createBot, getBot, isUuid, parseMeetingUrl } from "../recall/bots.ts";
+import { RecallHttpError } from "../recall/client.ts";
+import { hash, instant, latest, replayWindow, selectBot, transaction, withRoomLock, type Session } from "./store.ts";
 
 export interface MeetingRequest {
   customerId: string;
   assistantId: string;
   meetingUrl: string;
+  /** Host-issued occurrence UUID, stable across joins. Omit for an ad hoc call. */
+  meetingId?: string;
+  /** Supply the same session UUID to replay a specific join after it has ended. */
+  sessionId?: string;
+  rejoinOnly?: boolean;
 }
 
-const replayWindow = 55 * 60_000;
 const ended = new Set(["call_ended", "done", "fatal", "media_expired"]);
-const pending = new Map<string, Promise<{ id: string; reused: boolean }>>();
 
 function roomIdentity(url: URL): string {
   // These platforms put the room ID in the path. Admission and account
@@ -40,118 +40,180 @@ export function demoRequest(meetingUrl: string): MeetingRequest {
   return { customerId: "demo-customer", assistantId: "sales-coach", meetingUrl };
 }
 
-export function roomFolder(directory: string, request: MeetingRequest) {
+export function roomScope(request: MeetingRequest) {
   const { region } = getRecallConfig();
   const { customerId, assistantId, meetingUrl } = request;
-  if (!customerId?.trim() || !assistantId?.trim()) throw new Error("Customer and assistant IDs are required.");
-  const url = parseMeetingUrl(meetingUrl);
-  const scope = [region, customerId.trim(), assistantId.trim(), roomIdentity(url)];
-  const fingerprint = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
-  return join(directory, "calls", fingerprint);
+  if (typeof customerId !== "string" || !customerId.trim() ||
+      typeof assistantId !== "string" || !assistantId.trim()) throw new Error("Customer and assistant IDs are required.");
+  return hash([region, customerId.trim(), assistantId.trim(), roomIdentity(parseMeetingUrl(meetingUrl))]);
 }
 
-export async function dispatchBot(directory: string, request: MeetingRequest) {
-  const folder = roomFolder(directory, request);
-  const current = pending.get(folder);
-  if (current) return { id: (await current).id, reused: true };
-  const operation = selectBot(folder, request.meetingUrl);
-  pending.set(folder, operation);
-  try {
-    return await operation;
-  } finally {
-    pending.delete(folder);
-  }
-}
-
-export async function latestAttempt(folder: string) {
-  const files = await readdir(folder);
-  let sequence = 0;
-  for (const file of files) {
-    const match = file.match(/^(\d+)\.json$/);
-    if (match) sequence = Math.max(sequence, Number(match[1]));
-  }
-  const path = join(folder, String(sequence));
-  const id = files.includes(sequence + ".id") ? await readFile(path + ".id", "utf8") : undefined;
-  return { sequence, id, path };
-}
-
-async function selectBot(folder: string, meetingUrl: string) {
-  await mkdir(folder, { recursive: true });
-  const { id, sequence } = await latestAttempt(folder);
-  if (id !== undefined) {
-    const bot = await getBot(id);
-    // Fail closed on empty, unfamiliar or intermediate statuses.
-    if (!bot.status_changes.some(change => ended.has(change.code))) {
-      return { id, reused: true };
-    }
-  }
-  const next = id ? sequence + 1 : sequence || 1;
-  return startAttempt(join(folder, String(next)), meetingUrl);
-}
-
-interface Operation {
-  key: string;
-  startedAt: number;
-  meetingId: string;
-  replacements: number;
-  recoverable: boolean;
-}
-
-export async function startAttempt(path: string, meetingUrl: string, previous?: Operation) {
+function plan(request: MeetingRequest) {
+  const meetingUrl = parseMeetingUrl(request.meetingUrl).href;
   const recordingConfig = liveRecordingConfig();
-  const operation = await reserve(path + ".json", previous);
-  const age = Date.now() - operation.startedAt;
+  const botName = "Recall Test Recorder";
+  const recoverable = Number(process.env.RECALL_AUTO_RECOVERY === "true");
+  const fingerprint = hash([meetingUrl, recordingConfig, botName, recoverable, getRecallConfig().apiKey]);
+  return { meetingUrl, recordingConfig, botName, recoverable, fingerprint };
+}
+
+function result(row: Session, reused: boolean) {
+  if (!row.botId) throw new Error("Bot is unconfirmed.");
+  return { id: row.botId, meetingId: row.meetingId, sessionId: row.sessionId, reused };
+}
+
+export async function dispatchBot(directory: string, request: MeetingRequest, selectForCli = false) {
+  const scope = roomScope(request);
+  if ((request.meetingId !== undefined && !isUuid(request.meetingId)) ||
+      (request.sessionId !== undefined && !isUuid(request.sessionId)) ||
+      (request.rejoinOnly && !request.meetingId)) throw new Error("Supply a valid meeting or session UUID.");
+  const meetingId = request.meetingId?.toLowerCase();
+  const sessionId = request.sessionId?.toLowerCase();
+
+  // Two callers can observe the same ended session. Only the first may advance
+  // it, even when the provider immediately reports the next bot as terminal.
+  const observed = transaction(directory, db => latest(db, scope));
+  return withRoomLock(directory, scope, async () => {
+    const cfg = plan(request);
+    const { current, existing, replay } = transaction(directory, db => ({
+      current: latest(db, scope),
+      existing: meetingId && db.prepare("SELECT scope FROM sessions WHERE meetingId=? LIMIT 1").get(meetingId),
+      replay: sessionId && db.prepare("SELECT * FROM sessions WHERE sessionId=?").get(sessionId) as unknown as Session | undefined,
+    }));
+    if (replay) {
+      if (replay.scope !== scope || (meetingId && replay.meetingId !== meetingId) || replay.fingerprint !== cfg.fingerprint) {
+        throw new Error("Session already belongs to another request.");
+      }
+      if (replay.botId) return result(replay, true);
+      if (replay.phase === "rejected") throw new Error("Session was rejected. Correct the request and use a new session ID.");
+    }
+    if (current && !current.botId && current.sessionId !== observed?.sessionId) {
+      throw new Error("Another caller already attempted this join. Check meeting:status.");
+    }
+    if (request.rejoinOnly && !existing) throw new Error("Unknown meeting. Use an existing meeting ID to rejoin.");
+    if (existing && (existing.scope !== scope || meetingId !== current?.meetingId)) {
+      throw new Error("Cannot reopen an older meeting or a meeting from a different room or customer.");
+    }
+    if (current?.botId) {
+      if (observed?.sessionId !== current.sessionId || !observed.botId) {
+        if (meetingId && meetingId !== current.meetingId) throw new Error("Another meeting started while waiting.");
+        if (sessionId && sessionId !== current.sessionId) throw new Error("Another session started while waiting.");
+        if (selectForCli) transaction(directory, db => selectBot(db, current.botId!));
+        return result(current, true);
+      }
+      const bot = await getBot(current.botId);
+      const terminal = bot.status_changes.filter(c => ended.has(c.code));
+      const lastEnd = terminal.reduce((end, c) => Math.max(end, instant(c.created_at)), -Infinity);
+      const conflicting = bot.status_changes.some(c => ["joining_call", "in_waiting_room", "in_call_recording",
+        "in_call_not_recording"].includes(c.code) && instant(c.created_at) > lastEnd);
+      if (!terminal.length || conflicting) {
+        if (meetingId && meetingId !== current.meetingId) throw new Error("Another meeting is active in this room.");
+        if (sessionId && sessionId !== current.sessionId) throw new Error("Another session is active in this room.");
+        if (selectForCli) transaction(directory, db => selectBot(db, current.botId!));
+        return result(current, true);
+      }
+    } else if (current && current.phase !== "rejected") {
+      if ((meetingId && current.meetingId !== meetingId) || (sessionId && current.sessionId !== sessionId)) {
+        throw new Error("Another create is unresolved. Check meeting:status.");
+      }
+      if (current.replacements && transaction(directory, db => db.prepare(`SELECT 1 FROM sessions s JOIN stops t
+        ON s.botId=t.botId WHERE s.meetingId=? AND s.seq=(SELECT max(seq) FROM sessions WHERE meetingId=? AND seq<?)`)
+        .get(current.meetingId, current.meetingId, current.seq))) {
+        throw new Error("A stop was recorded during replacement. Reconcile with Recall before another join.");
+      }
+      return send(directory, current, cfg, selectForCli);
+    }
+    return startSession(directory, scope, request, selectForCli);
+  });
+}
+
+// Caller holds the per-room lock. Commit the reservation BEFORE making a paid request.
+export async function startSession(directory: string, scope: string, request: MeetingRequest,
+    selectForCli: boolean, previous?: Session) {
+  const cfg = plan(request);
+  if (previous && previous.fingerprint !== cfg.fingerprint) throw new Error("Recovery settings changed.");
+  const meeting = previous?.meetingId ?? request.meetingId?.toLowerCase() ?? randomUUID();
+  const session = request.sessionId?.toLowerCase() ?? randomUUID();
+  const entry = transaction(directory, db => {
+    if (db.prepare("SELECT 1 FROM sessions WHERE meetingId=? AND scope<>?").get(meeting, scope)) {
+      throw new Error("Meeting ID already belongs to another room.");
+    }
+    if (previous && (latest(db, scope)?.sessionId !== previous.sessionId ||
+        db.prepare("SELECT 1 FROM stops WHERE botId=?").get(previous.botId) ||
+        db.prepare("SELECT 1 FROM control WHERE botId=?").get(previous.botId) === undefined)) {
+      throw new Error("Recovery is no longer current.");
+    }
+    db.prepare(`INSERT INTO sessions(scope,meetingId,sessionId,operationKey,startedAt,replacements,
+      recoverable,fingerprint,live,phase) VALUES (?,?,?,?,?,?,?,?,?,'pending')`).run(
+      scope, meeting, session, randomUUID(), Date.now(), previous ? previous.replacements + 1 : 0,
+      cfg.recoverable, cfg.fingerprint, Number(!!cfg.recordingConfig));
+    return latest(db, scope)!;
+  });
+  return send(directory, entry, cfg, selectForCli, previous?.botId, true);
+}
+
+async function send(directory: string, row: Session, cfg: ReturnType<typeof plan>, selectForCli: boolean,
+    replaceSelected?: string | null, fresh = false) {
+  const age = Date.now() - row.startedAt;
   if (age < 0 || age >= replayWindow) {
     throw new Error("Unconfirmed create outside the safe retry window. Check Recall Explorer first.");
   }
-  if (previous && operation.meetingId !== previous.meetingId) {
-    throw new Error("A different meeting has already started.");
+  if (row.fingerprint !== cfg.fingerprint) {
+    throw new Error("Pending request settings changed or are unknown. Restore the original settings or reconcile with Recall.");
   }
+  if (row.retryAt && row.retryAt > Date.now()) throw new Error("Retry-After is still in effect. Check meeting:status.");
   const bot = await createBot({
-    meetingUrl, botName: "Recall Test Recorder", idempotencyKey: operation.key,
-    metadata: { meeting_id: operation.meetingId }, recordingConfig,
+    meetingUrl: cfg.meetingUrl, recordingConfig: cfg.recordingConfig, botName: cfg.botName,
+    idempotencyKey: row.operationKey, metadata: { meeting_id: row.meetingId, session_id: row.sessionId },
+  }).then(created => {
+    const association = created.association;
+    if (association && (association.meetingId !== row.meetingId ||
+        (association.sessionId && association.sessionId !== row.sessionId))) {
+      throw new Error("Recall returned a different meeting or session. Check Recall Explorer.");
+    }
+    return created;
+  }).catch((error: unknown) => {
+    const http = error instanceof RecallHttpError ? error : undefined;
+    const status = http?.status;
+    // A later authorization error cannot disprove an earlier lost response.
+    const phase = fresh && http && !http.priorAttempt && status && [400, 401, 403, 404, 422].includes(status) ? "rejected"
+      : http?.retryAfterMs !== undefined || (status && [429,507].includes(status)) ? "retry" : "uncertain";
+    transaction(directory, db => {
+      db.prepare("UPDATE sessions SET phase=?, issue=?, retryAt=? WHERE sessionId=? AND botId IS NULL")
+        .run(phase, status ? "HTTP " + status : "response unconfirmed",
+          http?.retryAfterMs ? Date.now() + http.retryAfterMs : null, row.sessionId);
+    });
+    throw error;
   });
-  await writeFile(path + ".id", bot.id, { mode: 0o600 });
-  return { id: bot.id, reused: false };
+  return confirm(directory, row, bot.id.toLowerCase(), selectForCli, replaceSelected);
 }
 
-async function reserve(path: string, previous?: Operation): Promise<Operation> {
-  const entry = {
-    key: randomUUID(), startedAt: Date.now(), meetingId: previous?.meetingId ?? randomUUID(),
-    replacements: previous ? previous.replacements + 1 : 0,
-    recoverable: process.env.RECALL_AUTO_RECOVERY === "true",
-  };
-  try {
-    // Concurrent CLI and webhook processes must share one creation key.
-    await writeFile(path, JSON.stringify(entry), { flag: "wx", mode: 0o600 });
-    return entry;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-  return readOperation(path);
+function confirm(directory: string, row: Session, id: string, selectForCli: boolean, replaceSelected?: string | null) {
+  return transaction(directory, db => {
+    const update = db.prepare(`UPDATE sessions SET phase='confirmed',botId=?,issue=NULL,retryAt=NULL
+      WHERE sessionId=? AND botId IS NULL`).run(id, row.sessionId);
+    if (!update.changes) throw new Error("Session changed before confirmation. Check meeting:status.");
+    if (replaceSelected) db.prepare("UPDATE control SET botId=? WHERE botId=?").run(id, replaceSelected);
+    else if (selectForCli) selectBot(db, id);
+    return result({ ...row, botId: id }, false);
+  });
 }
 
-export async function readOperation(path: string): Promise<Operation> {
-  const raw = await readFile(path, "utf8");
-  let saved: Partial<Operation>;
-  try {
-    saved = JSON.parse(raw);
-  } catch {
-    throw new Error("Cannot read the saved operation. Check Recall Explorer before retrying.");
-  }
-  if (!isUuid(saved?.key) || typeof saved.startedAt !== "number" || !Number.isSafeInteger(saved.startedAt)) {
-    throw new Error("Invalid saved operation. Check Recall Explorer before retrying.");
-  }
-  // Reservations from before webhook support remain retryable but cannot auto-rejoin.
-  if (saved.meetingId === undefined) {
-    return { key: saved.key, startedAt: saved.startedAt, meetingId: randomUUID(), replacements: 0, recoverable: false };
-  }
-  if (!isUuid(saved.meetingId) || typeof saved.replacements !== "number" ||
-      !Number.isInteger(saved.replacements) || saved.replacements < 0 || saved.replacements > 2) {
-    throw new Error("Invalid meeting history. Check Recall Explorer before retrying.");
-  }
-  return {
-    key: saved.key, startedAt: saved.startedAt, meetingId: saved.meetingId,
-    replacements: saved.replacements, recoverable: saved.recoverable === true,
-  };
+// Read-only at Recall. Bind an uncertain reservation only to matching provider metadata.
+export async function reconcileBot(directory: string, sessionId: string, botId: string) {
+  if (!isUuid(sessionId) || !isUuid(botId)) throw new Error("Provide both session and bot UUIDs.");
+  const row = transaction(directory, db => db.prepare("SELECT * FROM sessions WHERE sessionId=?")
+    .get(sessionId.toLowerCase()) as unknown as Session | undefined);
+  if (!row || row.phase === "rejected") throw new Error("No matching unresolved session.");
+  return withRoomLock(directory, row.scope, async () => {
+    const current = transaction(directory, db => latest(db, row.scope));
+    if (current?.sessionId !== row.sessionId) throw new Error("Session is no longer current.");
+    if (current.botId === botId.toLowerCase()) return result(current, true);
+    if (current.botId) throw new Error("Session already has a different bot.");
+    const bot = await getBot(botId);
+    if (bot.association?.meetingId !== row.meetingId || bot.association.sessionId !== row.sessionId) {
+      throw new Error("Recall metadata does not match this meeting and session. No changes made.");
+    }
+    return confirm(directory, row, bot.id.toLowerCase(), true);
+  });
 }

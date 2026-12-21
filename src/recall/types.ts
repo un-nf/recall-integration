@@ -27,6 +27,7 @@ export interface BotRecording {
 }
 
 export interface RecallBot {
+  association?: { meetingId: string; sessionId?: string };
   id: string;
   status_changes: BotStatusChange[];
   recordings?: BotRecording[];

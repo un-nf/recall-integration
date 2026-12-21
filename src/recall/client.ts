@@ -14,6 +14,7 @@ const hints: Record<number, string> = {
 export class RecallHttpError extends Error {
   readonly status: number;
   readonly retryAfterMs?: number;
+  priorAttempt = false;
 
   constructor(status: number, retryAfterMs?: number) {
     const hint = hints[status] ?? (status >= 500 ? "Recall reported a server error." : "Request rejected.");
@@ -64,9 +65,10 @@ export async function requestRecall(
     }
   } else {
     await response.body?.cancel().catch(() => {});
-    const seconds = response.headers.get("Retry-After");
-    if (seconds && /^\d+$/.test(seconds) && [429, 507].includes(response.status)) {
-      retryAfterMs = Number(seconds) * 1000;
+    const hint = response.headers.get("Retry-After")?.trim();
+    if (hint && [429, 502, 503, 504, 507].includes(response.status)) {
+      const delay = /^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+      if (Number.isSafeInteger(delay) && Date.now() + delay <= 8.64e15) retryAfterMs = Math.max(0, delay);
     }
   }
   // Do not include provider error bodies, which can echo private meeting links.
@@ -79,6 +81,7 @@ export async function retryIdempotent<T>(operation: () => Promise<T>): Promise<T
     try {
       return await operation();
     } catch (error) {
+      if (attempt && error instanceof RecallHttpError) error.priorAttempt = true;
       if (attempt >= 2) throw error;
       let delay = 250 * 2 ** attempt;
       if (error instanceof RecallHttpError) {
@@ -89,7 +92,7 @@ export async function retryIdempotent<T>(operation: () => Promise<T>): Promise<T
       }
       // Leave long rate-limit waits to the caller rather than retrying too soon.
       if (delay > 5_000) throw error;
-      await wait(delay);
+      await wait(delay + Math.floor(Math.random() * 100));
     }
   }
 }

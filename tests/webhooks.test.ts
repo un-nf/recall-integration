@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { beforeEach, afterEach } from "node:test";
 import type { LiveEvent } from "../src/meetings/events.ts";
+import { transaction } from "../src/meetings/store.ts";
 import { createApp } from "../src/server.ts";
 
 const original = process.env;
@@ -70,11 +71,10 @@ async function send(path: string, body: string, headers = signed(body)) {
 test("signed dashboard events keep bot, recording and transcript statuses distinct", async () => {
   const names = ["bot.in_call_recording", "bot.call_ended", "bot.done", "recording.done", "transcript.done"];
   for (const name of names) assert.equal(await send(dashboard, payload(name)), 202);
-  const folder = join(directory, "events", botId, "dashboard");
-  const events = await Promise.all((await readdir(folder)).map(async file =>
-    JSON.parse(await readFile(join(folder, file), "utf8"))));
+  const events = transaction(directory, db => db.prepare("SELECT * FROM events").all());
   assert.deepEqual(events.map(e => e.event).sort(), names.sort());
   const ready = events.find(e => e.event === "transcript.done");
+  assert.ok(ready);
   assert.equal(ready.recordingId, recordingId);
   assert.equal(ready.transcriptId, transcriptId);
   assert.doesNotMatch(JSON.stringify(events), /never-store/);
@@ -96,11 +96,13 @@ test("real-time speech has a separate route and saves no words or names", async 
   assert.equal(line.speakerName, "never-store");
   assert.equal(line.text, "never-store");
   assert.ok(line.receivedAtMs >= before && line.receivedAtMs <= Date.now());
-  const folder = join(directory, "events", botId, "live");
-  const raw = await readFile(join(folder, (await readdir(folder))[0]), "utf8");
-  assert.deepEqual(JSON.parse(raw), {
-    botId, recordingId, transcriptId, channel: "live", event: "transcript.data", wordCount: 1,
-  });
+  const saved = transaction(directory, db => db.prepare("SELECT * FROM events").all());
+  assert.equal(saved.length, 1);
+  const raw = JSON.stringify(saved);
+  assert.equal(saved[0].wordCount, 1);
+  assert.equal(saved[0].botId, botId);
+  assert.equal(saved[0].recordingId, recordingId);
+  assert.equal(saved[0].transcriptId, transcriptId);
   assert.doesNotMatch(raw, /never-store/);
 });
 
@@ -109,7 +111,7 @@ test("parallel retries of a signed delivery produce one record", async () => {
   const headers = signed(body);
   const codes = await Promise.all([send(dashboard, body, headers), send(dashboard, body, headers)]);
   assert.deepEqual(codes.sort(), [202, 204]);
-  assert.equal((await readdir(join(directory, "events", botId, "dashboard"))).length, 1);
+  assert.equal(transaction(directory, db => db.prepare("SELECT * FROM events").all()).length, 1);
 });
 
 test("raw body verification rejects missing, stale, future, tampered and wrong signatures", async () => {

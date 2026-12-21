@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { beforeEach, afterEach } from "node:test";
+import type { LiveEvent } from "../src/meetings/events.ts";
 import { createApp } from "../src/server.ts";
 
 const original = process.env;
@@ -18,13 +19,15 @@ const live = "/webhooks/transcript";
 let directory: string;
 let server: ReturnType<typeof createApp>;
 let origin: string;
+let received: LiveEvent[];
 
 beforeEach(async () => {
   process.env = { ...original, RECALL_WORKSPACE_VERIFICATION_SECRET: "whsec_" + secret.toString("base64") };
   delete process.env.RECALL_SVIX_WEBHOOK_SECRET;
   delete process.env.RECALL_AUTO_RECOVERY;
   directory = await mkdtemp(join(tmpdir(), "recall-http-"));
-  server = createApp(directory).listen(0, "127.0.0.1");
+  received = [];
+  server = createApp(directory, event => received.push(event)).listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -81,10 +84,23 @@ test("real-time speech has a separate route and saves no words or names", async 
   const body = payload("transcript.data");
   assert.equal(await send(dashboard, body), 422);
   assert.equal(await send(live, payload("transcript.done")), 422);
-  assert.equal(await send(live, body), 202);
+  const headers = signed(body);
+  assert.equal(await send(live, body + " ", headers), 401);
+  assert.equal(received.length, 0);
+  const before = Date.now();
+  assert.equal(await send(live, body, headers), 202);
+  assert.equal(await send(live, body, headers), 204);
+  assert.equal(received.length, 1);
+  const line = received[0].utterance;
+  assert.equal(line.speakerId, 2);
+  assert.equal(line.speakerName, "never-store");
+  assert.equal(line.text, "never-store");
+  assert.ok(line.receivedAtMs >= before && line.receivedAtMs <= Date.now());
   const folder = join(directory, "events", botId, "live");
   const raw = await readFile(join(folder, (await readdir(folder))[0]), "utf8");
-  assert.equal(JSON.parse(raw).wordCount, 1);
+  assert.deepEqual(JSON.parse(raw), {
+    botId, recordingId, transcriptId, channel: "live", event: "transcript.data", wordCount: 1,
+  });
   assert.doesNotMatch(raw, /never-store/);
 });
 

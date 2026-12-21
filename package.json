@@ -7,9 +7,10 @@
   },
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch src/server.ts",
+    "demo:live": "node scripts/demo-live.ts",
     "tunnel": "node scripts/tunnel.ts",
     "start": "node --env-file-if-exists=.env src/server.ts",
-    "test": "node --test tests/health.test.ts tests/recall/bots.test.ts tests/meetings/dispatch.test.ts tests/meetings/recovery.test.ts tests/webhooks.test.ts",
+    "test": "node --test tests/health.test.ts tests/recall/bots.test.ts tests/meetings/dispatch.test.ts tests/meetings/recovery.test.ts tests/meetings/transcript.test.ts tests/webhooks.test.ts",
     "recall:check": "node --env-file-if-exists=.env src/recall/cli.ts check",
     "bot:create": "node --env-file-if-exists=.env src/recall/cli.ts create",
     "bot:recordings": "node --env-file-if-exists=.env src/recall/cli.ts recordings",

@@ -64,10 +64,12 @@ function readRecording(value: unknown): BotRecording {
       !isRecord(value.status) || typeof value.status.code !== "string") {
     throw new Error("Recall returned an invalid recording.");
   }
+  const startedAtMs = typeof value.started_at === "string" ? Date.parse(value.started_at) : NaN;
   const media = isRecord(value.media_shortcuts) ? value.media_shortcuts : {};
   return {
     id: value.id,
     status: value.status.code,
+    ...(Number.isFinite(startedAtMs) ? { startedAtMs } : {}),
     videoAvailable: hasDownload(media.video_mixed),
     transcriptAvailable: hasDownload(media.transcript),
   };

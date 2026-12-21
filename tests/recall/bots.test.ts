@@ -153,13 +153,13 @@ test("recordings expose availability for each segment without leaking private li
   const log = t.mock.method(console, "log", () => {});
   const media = { data: { download_url: "https://example.test/private?signature=secret" } };
   const recordings = [
-    { id, status: { code: "done" }, media_shortcuts: { video_mixed: media, transcript: null } },
+    { id, started_at: "2026-01-01T00:00:00Z", status: { code: "done" }, media_shortcuts: { video_mixed: media, transcript: null } },
     { id: id.replace(/1$/, "2"), status: { code: "processing" }, media_shortcuts: { transcript: media } },
   ];
   t.mock.method(globalThis, "fetch", async () => Response.json({ ...created, recordings }));
   const bot = await getBot(id);
   assert.deepEqual(bot.recordings, [
-    { id, status: "done", videoAvailable: true, transcriptAvailable: false },
+    { id, startedAtMs: Date.UTC(2026, 0, 1), status: "done", videoAvailable: true, transcriptAvailable: false },
     { id: recordings[1].id, status: "processing", videoAvailable: false, transcriptAvailable: true },
   ]);
   await runCommand(["recordings", id]);

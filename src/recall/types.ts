@@ -19,6 +19,7 @@ export interface BotStatusChange {
 }
 
 export interface BotRecording {
+  startedAtMs?: number;
   id: string;
   status: string;
   videoAvailable: boolean;

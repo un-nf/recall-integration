@@ -2,7 +2,8 @@
  * Per-bot real-time endpoints deliver speech. Neither endpoint serves private data.
  */
 import { createServer, type IncomingMessage } from "node:http";
-import { parseEvent, recordDelivery, type StatusEvent } from "./meetings/events.ts";
+import { createLiveDisplay } from "./meetings/transcript.ts";
+import { parseEvent, recordDelivery, type LiveEvent, type StatusEvent } from "./meetings/events.ts";
 import { recoverBot, stopRecovery } from "./meetings/recovery.ts";
 import { verifyWebhook, WebhookError } from "./recall/webhooks.ts";
 
@@ -22,7 +23,7 @@ async function handleStatus(directory: string, event: StatusEvent) {
   if (id) console.log("Replacement bot", id);
 }
 
-export function createApp(directory = ".local") {
+export function createApp(directory = ".local", onLive?: (event: LiveEvent) => void) {
   return createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/health") {
       response.writeHead(200, { "Content-Type": "application/json" });
@@ -39,6 +40,7 @@ export function createApp(directory = ".local") {
 
     try {
       const raw = await readBody(request);
+      const receivedAtMs = Date.now();
       const id = verifyWebhook(channel, request.headers, raw);
       let value: unknown;
       try {
@@ -46,7 +48,7 @@ export function createApp(directory = ".local") {
       } catch {
         throw new WebhookError(400);
       }
-      const event = parseEvent(channel, value);
+      const event = parseEvent(channel, value, receivedAtMs);
       if (event?.event === "bot.call_ended" || event?.event === "bot.recording_permission_denied") {
         await stopRecovery(directory, event.botId);
       }
@@ -55,6 +57,10 @@ export function createApp(directory = ".local") {
         return;
       }
       response.writeHead(202).end();
+      if (event.channel === "live" && onLive) {
+        onLive(event);
+        return;
+      }
       console.log(event.channel, event.event, event.botId);
       if (event.channel === "dashboard" && event.event === "bot.fatal") {
         // Never delay the acknowledgement for a timer or outbound API request.
@@ -63,6 +69,10 @@ export function createApp(directory = ".local") {
         });
       }
     } catch (error) {
+      if (response.headersSent) {
+        console.error("Could not display the accepted webhook.");
+        return;
+      }
       const status = error instanceof WebhookError ? error.status : 500;
       if (status >= 500) console.error("Webhook unavailable. Check signing configuration and local storage.");
       response.writeHead(status).end();
@@ -72,9 +82,12 @@ export function createApp(directory = ".local") {
 
 if (import.meta.main) {
   const port = Number(process.env.PORT ?? 3000);
-  createApp().listen(port, "127.0.0.1", () => {
+  const showLive = process.env.RECALL_LIVE_TRANSCRIPTION === "true" && process.stdout.isTTY;
+  createApp(".local", showLive ? createLiveDisplay() : undefined).listen(port, "127.0.0.1", () => {
     console.log(`Health check available at http://127.0.0.1:${port}/health`);
     console.log("Dashboard events: POST /webhooks/recall");
     console.log("Live transcript: POST /webhooks/transcript");
+    console.log(showLive ? "Speaker names and speech will appear in this terminal."
+      : "Speech hidden. Enable RECALL_LIVE_TRANSCRIPTION in an interactive terminal to see words.");
   });
 }

@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { readUtterance, type Utterance } from "./transcript.ts";
 import { isUuid } from "../recall/bots.ts";
 import { WebhookError, type Channel } from "../recall/webhooks.ts";
 
@@ -24,6 +25,7 @@ export interface LiveEvent {
   recordingId: string;
   transcriptId: string;
   wordCount: number;
+  utterance: Utterance;
 }
 
 const botEvents = new Set([
@@ -44,7 +46,7 @@ function resourceId(value: unknown) {
   return id.toLowerCase();
 }
 
-export function parseEvent(channel: Channel, value: unknown): StatusEvent | LiveEvent | undefined {
+export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date.now()): StatusEvent | LiveEvent | undefined {
   const envelope = object(value);
   const event = envelope.event;
   if (typeof event !== "string" || !event) throw new WebhookError(400);
@@ -56,12 +58,11 @@ export function parseEvent(channel: Channel, value: unknown): StatusEvent | Live
   const details = object(data.data);
   const botId = resourceId(data.bot);
   if (live) {
-    if (!Array.isArray(details.words) || !details.words.every(word => typeof object(word).text === "string")) {
-      throw new WebhookError(400);
-    }
+    if (!Array.isArray(details.words)) throw new WebhookError(400);
     return {
       channel: "live", event, botId, recordingId: resourceId(data.recording),
       transcriptId: resourceId(data.transcript), wordCount: details.words.length,
+      utterance: readUtterance(details, receivedAtMs),
     };
   }
 
@@ -82,9 +83,14 @@ export function parseEvent(channel: Channel, value: unknown): StatusEvent | Live
 export async function recordDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent) {
   const digest = createHash("sha256").update(deliveryId).digest("hex");
   const folder = join(directory, "events", event.botId, event.channel);
+  // Only these live fields may reach disk, even if we add more speaker attributes later.
+  const summary = event.channel === "live" ? {
+    channel: event.channel, event: event.event, botId: event.botId,
+    recordingId: event.recordingId, transcriptId: event.transcriptId, wordCount: event.wordCount,
+  } : event;
   await mkdir(folder, { recursive: true });
   try {
-    await writeFile(join(folder, digest + ".json"), JSON.stringify(event), { flag: "wx", mode: 0o600 });
+    await writeFile(join(folder, digest + ".json"), JSON.stringify(summary), { flag: "wx", mode: 0o600 });
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;

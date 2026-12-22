@@ -44,29 +44,74 @@ Once you see speech, choose the speaker under **Prospect**. For a solo test, sel
 
 ## Integrate it into your app
 
-Run `npm run demo:ticket` to see the same report as JSON and the four fields a [support app](examples/support.ts) keeps for its ticket timeline. It runs offline.
+You can replace the demo CRM with your own application and reuse the bot management, webhook handling, transcription and reporting logic in [`MeetingIntegration`](src/integration/index.ts).
 
-Use [MeetingIntegration](src/integration/index.ts) in your Node backend. Set `RECALL_LIVE_TRANSCRIPTION=true` and start one receiver per workspace. The CRM starts its own receiver, so stop it before running this on the same port.
+For example, a support app might link meetings to tickets, display live captions and save meeting activity to the ticket's timeline. Run `npm run demo:ticket` to see the full JSON report and the four fields the example selects for the timeline. This demo runs offline.
+
+### 1. Initialize the integration
+
+Use the [webhook setup](docs/integration.md#webhook-setup) from the live demo and set `RECALL_LIVE_TRANSCRIPTION=true` in your backend's environment. When your Node backend starts, create one instance of `MeetingIntegration` and share it across your request handlers.
 
 ```ts
 import { MeetingIntegration } from "./src/integration/index.ts";
 
 const meetings = new MeetingIntegration(".local");
-meetings.onTranscript(event => showCaption(event.reference, event.data));
-meetings.onMeetingComplete(report => saveActivity(report.reference, report.meetingId, report.wordCount));
 meetings.webhookServer().listen(3000, "127.0.0.1");
 ```
 
-Provide your own `showCaption` and `saveActivity` handlers. In your authenticated join route, authorize the record, confirm consent and reuse the same session UUID if you retry.
+The webhook server receives events for all your meeting bots. The [live CRM](examples/crm/server.ts) already starts one on port 3000, so stop it before using that port in your own app. The integration stores meeting and ticket IDs in a local SQLite database under `.local`.
+
+### 2. Handle meeting events
+
+Register these handlers once at startup. Your app supplies `showCaption` and `saveActivity`. Both receive a `reference` that identifies the customer and ticket the event belongs to.
 
 ```ts
-const reference = { customerId: account.id, type: "ticket", id: ticket.id };
-const bot = await meetings.join({
-  reference, actorId: user.id, assistantId: "support", meetingUrl, sessionId: joinRequest.id,
+// Display incoming speech to users who can view this ticket.
+meetings.onTranscript(event => {
+  showCaption(event.reference, event.data);
+});
+
+// Save meeting activity to the ticket's timeline when the report is ready.
+meetings.onMeetingComplete(report => {
+  saveActivity(report.reference, report.meetingId, report.wordCount);
 });
 ```
 
-The integration saves the link to your record before contacting Recall. After the call, use `await meetings.getReport(reference, bot.meetingId)` to reopen it. The default capture requests 24 hours of retention with mixed video disabled.
+See [examples/support.ts](examples/support.ts) for how to filter events by customer and ticket.
+
+### 3. Send a bot to a meeting
+
+When a user requests a bot, verify that they can access the ticket and confirm recording consent. In your backend's join route, use the authenticated user, their account, the ticket and the meeting URL they supplied.
+
+Generate a UUID for each new join request and save it as `joinRequest.id`. Reuse that UUID if you retry the same request.
+
+```ts
+const reference = {
+  customerId: account.id,
+  type: "ticket",
+  id: ticket.id
+};
+
+const bot = await meetings.join({
+  reference,
+  actorId: user.id,
+  assistantId: "support",
+  meetingUrl,
+  sessionId: joinRequest.id
+});
+```
+
+### 4. Retrieve the meeting report
+
+After the call, use the ticket reference and the meeting ID returned by `join` to reopen the report.
+
+```ts
+const report = await meetings.getReport(reference, bot.meetingId);
+```
+
+The [report](src/integration/contracts.ts) includes the transcript, speakers, recording information and meeting statistics. Check `report.status` to see whether processing is complete. By default, the integration requests 24 hours of retention from Recall and disables mixed video recording.
+
+## More examples and guides
 
 - [Integration guide](docs/integration.md) covers webhook handling, retries, CLI commands and deployment.
 - [CRM example](examples/crm/README.md) shows where to replace the demo data, playbook and UI.

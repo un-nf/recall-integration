@@ -1,5 +1,6 @@
 /** Translate the host's input once and expose only the bot fields it needs. */
 import { randomUUID } from "node:crypto";
+import { publicHttpsUrl } from "../config.ts";
 import { RecallNetworkError, requestRecall, retryIdempotent } from "./client.ts";
 import type { BotRecording, BotStatusChange, CreateBotRequest, RecallBot } from "./types.ts";
 
@@ -16,9 +17,9 @@ export function validTimestamp(value: string) {
 }
 
 export function parseMeetingUrl(meetingUrl: string): URL {
-  const url = URL.parse(meetingUrl);
-  if (!url || url.protocol !== "https:" || url.username || url.password) {
-    throw new Error("Provide an HTTPS meeting URL without embedded credentials.");
+  const url = publicHttpsUrl(meetingUrl);
+  if (!url) {
+    throw new Error("Provide a public HTTPS meeting URL without embedded credentials.");
   }
   return url;
 }
@@ -130,7 +131,8 @@ export async function getBot(id: string): Promise<RecallBot> {
 
 export async function leaveBot(id: string, key: string = randomUUID()): Promise<void> {
   // Recall acknowledges the POST without returning a bot to parse.
-  const response = await requestRecall("POST", `${botPath(id)}leave_call/`, {}, key);
+  const path = `${botPath(id)}leave_call/`;
+  const response = await retryIdempotent(() => requestRecall("POST", path, {}, key));
   await response.body?.cancel();
 }
 

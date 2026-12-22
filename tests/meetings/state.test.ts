@@ -136,6 +136,20 @@ test("long Retry-After applies to the next CLI invocation too", async () => {
   assert.equal(creates.length, 1);
 });
 
+// An exhausted ad hoc bot pool can return 507 without a Retry-After header. Keep the same key and prevent a second command from skipping the 30-second wait.
+test("ad hoc capacity errors save the retry deadline across invocations", async () => {
+  globalThis.fetch = async (_url, init) => {
+    creates.push(init!);
+    return new Response(null, { status: 507 });
+  };
+  const now = Date.now();
+  await assert.rejects(dispatchBot(directory, request), /507/);
+  const session = meetingStatus(directory).sessions[0];
+  assert.ok(session.retryAt && Date.parse(session.retryAt) >= now + 30_000);
+  await assert.rejects(dispatchBot(directory, request), /Retry-After/);
+  assert.equal(creates.length, 1);
+});
+
 // Two operators press leave at once. Both calls should finish but the mock must see one leave request with a distinct idempotency key. The CLI also needs a durable acknowledgement.
 test("a leave is serialized, durable and idempotent across callers", async () => {
   const { id } = await dispatchBot(directory, request);

@@ -62,8 +62,7 @@ function uuid(value: unknown) {
   return value.toLowerCase();
 }
 
-// One transactional import. Leave the previous files untouched for rollback.
-// No guessed replay of a pending operation whose original payload is unknown.
+// One transactional import. Leave the previous files untouched for rollback. No guessed replay of a pending operation whose original payload is unknown.
 function migrate(db: DatabaseSync, directory: string) {
   db.exec(schema);
   const calls = join(directory, "calls");
@@ -124,6 +123,7 @@ export function instant(value: string) {
   return Date.parse(value) * 1000 + Number(fraction.padEnd(6, "0").slice(3, 6));
 }
 
+// For multiple servers, replace local SQLite with a shared transactional database such as PostgreSQL. Preserve unique constraints for sessions, bots and webhook events.
 export function transaction<T>(directory: string, work: (db: DatabaseSync) => T): T {
   mkdirSync(directory, { recursive: true });
   const db = new DatabaseSync(join(directory, "meetings.sqlite"));
@@ -133,8 +133,7 @@ export function transaction<T>(directory: string, work: (db: DatabaseSync) => T)
     if (version === 0) migrate(db, directory);
     else if (version !== 1 && version !== 2) throw new Error("Unexpected meetings database version.");
     if (version !== 2) {
-      // V1 did not retain separate owner IDs. Count unassigned open sessions
-      // conservatively until a terminal webhook or a provider lookup identifies departure.
+      // V1 did not retain separate owner IDs. Count unassigned open sessions conservatively until a terminal webhook or a provider lookup identifies departure.
       db.exec(`
         ALTER TABLE sessions ADD COLUMN customerKey TEXT;
         ALTER TABLE sessions ADD COLUMN actorKey TEXT;
@@ -159,12 +158,12 @@ export function transaction<T>(directory: string, work: (db: DatabaseSync) => T)
   }
 }
 
-// A separate SQLite write lock per room spans the remote check and dispatch.
-// OS locks release on process exit. Other rooms and inbound events keep working.
+// A separate SQLite write lock per room spans the remote check and dispatch. OS locks release on process exit. Other rooms and inbound events keep working.
 export async function withRoomLock<T>(directory: string, scope: string, work: () => Promise<T>) {
   if (!/^[a-f0-9]{64}$/.test(scope)) throw new Error("Invalid room key.");
   const locks = join(directory, "locks");
   mkdirSync(locks, { recursive: true });
+  // For multiple servers, replace this file lock with a shared lock keyed by scope. Hold it through the provider check and dispatch so two workers cannot send competing bots.
   const lock = new DatabaseSync(join(locks, scope + ".sqlite"));
   try {
     const deadline = performance.now() + 12_000;

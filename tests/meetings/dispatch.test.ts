@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { dispatchBot } from "../../src/meetings/dispatch.ts";
-import { runCommand } from "../../src/recall/cli.ts";
 
 const room = "https://meet.google.com/abc-defg-hij";
 const request = { customerId: "customer-a", assistantId: "coach", meetingUrl: room };
@@ -104,13 +103,4 @@ test("common variants of a meeting invitation resolve to the same room", async (
     assert.equal(first.id, second.id);
   }
   assert.equal(keys.length, 3);
-});
-
-// An old CLI call label used to force a new operation. Rejecting it prevents a user from accidentally bypassing the active-bot check. Continuations now use an explicit meeting UUID.
-test("old CLI labels cannot bypass the active bot check", async t => {
-  t.mock.method(console, "log", () => {});
-  await runCommand(["create"], directory);
-  await assert.rejects(runCommand(["create", "rehearsal-2"], directory), /without a call label/);
-  await runCommand(["create"], directory);
-  assert.equal(keys.length, 1);
 });

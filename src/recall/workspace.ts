@@ -1,6 +1,5 @@
-/** Use Recall's inventory and usage APIs. Keep meeting URLs, names, metadata
- * and download links out of both the CLI output and the operations database.
- */
+/** Use Recall's inventory and usage APIs. Keep meeting URLs, names, metadata and download links out of both the CLI output and the operations database. */
+import { recallRegion } from "../config.ts";
 import { isUuid, readStatus, validTimestamp } from "./bots.ts";
 import { requestRecall } from "./client.ts";
 
@@ -12,8 +11,7 @@ async function readObject(path: string) {
 }
 
 export async function usageSeconds() {
-  // Omitting date bounds requests all workspace history in the selected region.
-  // This number can lag recent calls. Never use it to admit concurrent requests.
+  // Omitting date bounds requests all workspace history in the selected region. This number can lag recent calls. Never use it to admit concurrent requests.
   const { bot_total } = await readObject("billing/usage/");
   if (typeof bot_total !== "number" || !Number.isFinite(bot_total) || bot_total < 0) {
     throw new Error("Invalid Recall usage total.");
@@ -40,24 +38,41 @@ async function page(path: string) {
       count < results.length || (next !== null && typeof next !== "string")) {
     throw new Error("Invalid Recall pagination.");
   }
-  return { bots: results.map(summary), count, more: next !== null };
+  return { bots: results.map(summary), count, next };
 }
 
-// Fetch a count for all visible records. For larger workspaces ask Recall to
-// filter the remaining work to open or processing bots. Page numbers are built
-// locally so a response can never redirect our credentials to another URL.
+// Use Recall's next query verbatim, but never follow a different host or API path with the workspace token.
+function nextPage(next: string) {
+  const list = new URL("https://" + recallRegion() + ".recall.ai/api/v1/bot/");
+  const url = URL.parse(next, list.href);
+  if (!url || url.origin !== list.origin || url.pathname !== list.pathname || !url.search ||
+      url.username || url.password || url.hash) return null;
+  return "bot/" + url.search;
+}
+
 const openStatuses = ["ready", "joining_call", "in_waiting_room", "in_call_not_recording",
   "recording_permission_allowed", "recording_permission_denied", "in_call_recording", "call_ended", "recording_done"];
+
 export async function workspaceBots() {
   const first = await page("bot/");
-  if (!first.more) return { total: first.count, bots: first.bots, partial: first.bots.length !== first.count };
-  const query = openStatuses.map(code => "status=" + code).join("&");
+  if (first.next === null) return { total: first.count, bots: first.bots, partial: first.bots.length !== first.count };
+
+  // Avoid paging through years of completed meetings. The first count is for the entire workspace.
   const bots = new Map<string, ListedBot>();
-  // Stay below the List Bots rate limit. Membership can change while paging.
-  for (let n = 1; n <= 40; n++) {
-    const current = await page(`bot/?${query}&page=${n}`);
+  const visited = new Set<string>();
+  let path: string | null = "bot/?" + openStatuses.map(code => "status=" + code).join("&");
+  let expected: number | undefined;
+  let changed = false;
+  while (path && visited.size < 40 && !visited.has(path)) {
+    visited.add(path);
+    const current = await page(path);
+    expected ??= current.count;
+    if (expected !== current.count) changed = true;
     for (const bot of current.bots) bots.set(bot.id, bot);
-    if (!current.more) return { total: first.count, bots: [...bots.values()], partial: bots.size !== current.count };
+    if (current.next === null) {
+      return { total: first.count, bots: [...bots.values()], partial: changed || bots.size !== current.count };
+    }
+    path = nextPage(current.next);
   }
   return { total: first.count, bots: [...bots.values()], partial: true };
 }

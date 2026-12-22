@@ -148,12 +148,14 @@ test("missing webhook configuration fails closed while health stays public", asy
   delete process.env.RECALL_WORKSPACE_VERIFICATION_SECRET;
   assert.equal(await send(dashboard, payload("bot.done")), 503);
   assert.equal(await send(live, payload("transcript.data")), 503);
-  assert.equal((await fetch(origin + "/health")).status, 200);
+  const health = await fetch(origin + "/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+  assert.equal((await fetch(origin + "/.env")).status, 404);
   assert.equal((await fetch(origin + dashboard)).status, 404);
 });
 
-// Reproduce an old bot's delayed webhook arriving mid-call. Age and order
-// are independent. A different bot can have an equally late first status.
+// Reproduce an old bot's delayed webhook arriving mid-call. Age and order are independent. A different bot can have an equally late first status.
 test("dashboard logs explain stale, delayed and duplicate deliveries without losing history", async t => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => { lines.push(line); });
@@ -182,8 +184,7 @@ test("dashboard logs explain stale, delayed and duplicate deliveries without los
   assert.doesNotMatch(lines.join(" "), /never-store/);
 });
 
-// A completed recording does not close a sibling recording or its transcript.
-// Even a fast, out-of-order message can be stale without meriting a delay warning.
+// A completed recording does not close a sibling recording or its transcript. Even a fast, out-of-order message can be stale without meriting a delay warning.
 test("stale labels are scoped to the exact media resource", async t => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => { lines.push(line); });
@@ -206,8 +207,7 @@ test("stale labels are scoped to the exact media resource", async t => {
   assert.match(lines[5], /^\[STATUS\] .*transcript.processing$/);
 });
 
-// A repeated speech event should be visible for debugging, but it must never
-// print a second speaker line, the raw text, or the signing headers.
+// A repeated speech event should be visible for debugging, but it must never print a second speaker line, the raw text, or the signing headers.
 test("duplicate speech logs contain only resource identifiers and event type", async t => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => { lines.push(line); });

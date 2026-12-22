@@ -1,6 +1,4 @@
-/** Final utterances stay in memory. Use participant IDs within a meeting,
- * since different speakers can have the same display name.
- */
+/** Final utterances stay in memory. Use participant IDs within a meeting, since different speakers can have the same display name. */
 import { stripVTControlCharacters } from "node:util";
 import { getBot } from "../recall/bots.ts";
 import { WebhookError } from "../recall/webhooks.ts";
@@ -80,9 +78,7 @@ async function recordingStart(botId: string, recordingId: string) {
   return bot.recordings?.find(recording => recording.id === recordingId)?.startedAtMs;
 }
 
-/** Look up the recording clock once per recording. Never delay webhook
- * acknowledgement or the first spoken line while waiting for the API.
- */
+/** Look up the recording clock once per recording. Never delay webhook acknowledgement or the first spoken line while waiting for the API. */
 export function createLiveDisplay(lookup = recordingStart, print: (line: string) => void = console.log) {
   const starts = new Map<string, number | undefined>();
   return (event: LiveEvent) => {

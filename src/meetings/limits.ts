@@ -1,6 +1,4 @@
-/** Host policy. These are sample product limits, independent of Recall's workspace quota.
- * All writers for one workspace must share this database and the same policy.
- */
+/** Host policy. These are sample product limits, independent of Recall's workspace quota. All writers for one workspace must share this database and the same policy. */
 import type { DatabaseSync } from "node:sqlite";
 import type { MeetingRequest } from "./dispatch.ts";
 import { hash } from "./store.ts";
@@ -26,9 +24,7 @@ export function botLimits() {
   };
 }
 
-// Recall enforces these clocks remotely, even when the webhook server is offline.
-// Keep its defaults for everyone-left, silence, permission denial and bot detection.
-// Tune the recording cap for long workshops before sending a bot. All values are seconds.
+// Recall enforces these clocks remotely, even when the webhook server is offline. Keep its defaults for everyone-left, silence, permission denial and bot detection. Tune the recording cap for long workshops before sending a bot. All values are seconds.
 export function automaticLeave() {
   return {
     waiting_room_timeout: integer("BOT_WAITING_ROOM_SECONDS", 300, 1),
@@ -45,13 +41,11 @@ export class CapacityError extends Error {
   }
 }
 
-// Only call inside the same BEGIN IMMEDIATE transaction that inserts the session.
-// A per-room lock alone cannot stop concurrent starts in different rooms.
+// SQLite uses BEGIN IMMEDIATE to serialize the capacity check and session insert. On a shared database, lock the relevant quota rows or use a serializable transaction to prevent concurrent overbooking.
 export function checkCapacity(db: DatabaseSync, request: MeetingRequest, now: number) {
   const limits = botLimits();
   const customerKey = hash([request.customerId.trim()]);
-  // Derive actorId from a signed-in user or stable service account. Older hosts
-  // without users share one conservative per-user allowance within each customer.
+  // Derive actorId from a signed-in user or stable service account. Older hosts without users share one conservative per-user allowance within each customer.
   const actor = request.actorId;
   if (actor !== undefined && (typeof actor !== "string" || !actor.trim())) throw new Error("Invalid actor ID.");
   const actorKey = hash([customerKey, actor?.trim() ?? null]);
@@ -63,8 +57,7 @@ export function checkCapacity(db: DatabaseSync, request: MeetingRequest, now: nu
   if (Number(active.customer) >= limits.customer) throw new CapacityError("customer concurrency");
   if (Number(active.actor) >= limits.user) throw new CapacityError("user concurrency");
 
-  // Count rejected attempts too. Reusing an active bot or retrying the same
-  // idempotency key does not create a new row and cannot consume another slot.
+  // Count rejected attempts too. Reusing an active bot or retrying the same idempotency key does not create a new row and cannot consume another slot.
   const recent = db.prepare(`SELECT count(*) AS total,
     count(*) FILTER (WHERE actorKey=? OR actorKey IS NULL) AS actor
     FROM sessions WHERE startedAt>?`).get(actorKey, now - 60_000)!;
@@ -73,8 +66,7 @@ export function checkCapacity(db: DatabaseSync, request: MeetingRequest, now: nu
   return { customerKey, actorKey };
 }
 
-// An accepted leave request or a quiet webhook stream is insufficient evidence.
-// Release only after observing a terminal state for the exact bot.
+// An accepted leave request or a quiet webhook stream is insufficient evidence. Release only after observing a terminal state for the exact bot.
 export function releaseBot(db: DatabaseSync, botId: string) {
   db.prepare("UPDATE sessions SET released=1 WHERE botId=? AND released=0").run(botId.toLowerCase());
 }

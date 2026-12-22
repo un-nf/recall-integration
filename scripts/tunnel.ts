@@ -1,6 +1,5 @@
-/** Explicit development command. Forward only the local HTTP port and keep
- * ngrok's request inspector off so it does not retain copies of live speech.
- */
+/** Explicit development command. Forward only the local HTTP port and keep ngrok's request inspector off so it does not retain copies of live speech. */
+import { publicHttpsUrl } from "../src/config.ts";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -13,9 +12,12 @@ const origin = process.env.PUBLIC_API_BASE_URL || file.PUBLIC_API_BASE_URL;
 const local = resolve(".local/tools", process.platform === "win32" ? "ngrok.exe" : "ngrok");
 const args = ["http", `http://127.0.0.1:${port}`, "--inspect=false"];
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT.");
+if (port === Number(process.env.CRM_PORT ?? file.CRM_PORT ?? 3100)) {
+  throw new Error("Keep the CRM private. Set PORT and CRM_PORT to different ports.");
+}
 if (origin) {
-  const url = URL.parse(origin);
-  if (!url || url.protocol !== "https:" || url.origin !== origin.replace(/\/$/, "")) {
+  const url = publicHttpsUrl(origin);
+  if (!url || url.href !== url.origin + "/") {
     throw new Error("Set PUBLIC_API_BASE_URL to an HTTPS origin without a path.");
   }
   args.push("--url", url.origin);

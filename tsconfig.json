@@ -15,6 +15,7 @@
     "erasableSyntaxOnly": true
   },
   "include": [
+    "examples/**/*.ts",
     "src/**/*.ts",
     "tests/**/*.ts",
     "scripts/**/*.ts"

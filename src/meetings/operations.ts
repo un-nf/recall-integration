@@ -1,6 +1,4 @@
-/** Operator-only view across a workspace. Never expose this through the public
- * webhook tunnel or show another customer's bot IDs in an embedded CRM.
- */
+/** Operator-only view across a workspace. Never expose this through the public webhook tunnel or show another customer's bot IDs in an embedded CRM. */
 import { usageSeconds, workspaceBots, type ListedBot } from "../recall/workspace.ts";
 import type { BotStatusChange } from "../recall/types.ts";
 import { RecallHttpError } from "../recall/client.ts";
@@ -10,8 +8,7 @@ import { instant, transaction } from "./store.ts";
 const exits = new Set(["call_ended", "done", "fatal", "media_expired"]);
 const liveStates = new Set(["joining_call", "in_waiting_room", "in_call_not_recording", "in_call_recording"]);
 
-// The API can include both recording and permission events. A permission
-// notification is not evidence that the bot stopped recording or left.
+// The API can include both recording and permission events. A permission notification is not evidence that the bot stopped recording or left.
 export function hasDeparted(changes: BotStatusChange[]) {
   let exit = -Infinity, active = -Infinity;
   for (const change of changes) {
@@ -32,8 +29,7 @@ function inspect(bot: ListedBot, now: number, leave: ReturnType<typeof automatic
   const scheduled = !departed && (state === "ready" || state === "unknown") && bot.joinAt !== null && bot.joinAt > now;
   const group = finished ? "finished" : departed ? "processing" : scheduled ? "scheduled"
     : liveStates.has(state) || state.startsWith("recording_permission_") ? "active" : "unknown";
-  // These are investigation thresholds, not cancellation timers. Old or external
-  // bots may have a different automatic_leave policy. Only Recall controls departure.
+  // These are investigation thresholds, not cancellation timers. Old or external bots may have a different automatic_leave policy. Only Recall controls departure.
   const thresholds: Record<string, number> = {
     ready: 120, joining_call: 120, in_waiting_room: leave.waiting_room_timeout + 30,
     in_call_not_recording: leave.in_call_not_recording_timeout + 30,
@@ -50,11 +46,11 @@ function inspect(bot: ListedBot, now: number, leave: ReturnType<typeof automatic
 
 export function localCapacity(directory: string, now = Date.now()) {
   const limits = botLimits();
+  const leave = automaticLeave();
   return transaction(directory, db => {
     const totals = db.prepare(`SELECT count(botId) AS confirmedBots, count(*) AS reservations,
       count(*) FILTER (WHERE startedAt>?) AS startsLastMinute FROM sessions`).get(now - 60_000)!;
-    // Short owner references help an operator group hot accounts. They are for
-    // display only. Admission uses the full keys and never trusts these prefixes.
+    // Short owner references help an operator group hot accounts. They are for display only. Admission uses the full keys and never trusts these prefixes.
     const open = db.prepare(`SELECT s.meetingId,s.sessionId,s.botId,s.phase,s.startedAt,
       substr(s.customerKey,1,12) AS customerRef, substr(s.actorKey,1,12) AS actorRef,
       count(*) OVER (PARTITION BY s.customerKey) AS customerSlots,
@@ -62,13 +58,25 @@ export function localCapacity(directory: string, now = Date.now()) {
       CASE WHEN t.leaveKey IS NOT NULL THEN t.requestedAt END AS leaveAt
       FROM sessions s LEFT JOIN stops t ON t.botId=s.botId
       WHERE s.released=0 AND s.phase<>'rejected' ORDER BY s.startedAt`).all();
+    // The watcher reads verified webhook history from SQLite. Only the explicit workspace snapshot calls List Bots.
+    const history = db.prepare("SELECT event,updatedAt FROM events WHERE botId=? AND event LIKE 'bot.%' AND updatedAt IS NOT NULL");
     const held = open.map(s => {
       const alerts: string[] = [];
       if (s.leaveAt && now - Number(s.leaveAt) > 60_000) alerts.push("Leave unconfirmed for over one minute");
       if (!s.botId && now - Number(s.startedAt) > 60_000) alerts.push("Unresolved dispatch holds capacity");
       if (Number(s.customerSlots) >= limits.customer) alerts.push("Customer concurrency limit reached");
       if (Number(s.userSlots) >= limits.user) alerts.push("User concurrency limit reached");
-      return { botId: s.botId, meetingId: s.meetingId, sessionId: s.sessionId, phase: s.phase,
+      let status = "unknown";
+      if (typeof s.botId === "string") {
+        const changes = history.all(s.botId).map(e => ({
+          code: String(e.event).slice(4), created_at: String(e.updatedAt), sub_code: null,
+        }));
+        const observed = inspect({ id:s.botId, joinAt:null, status_changes:changes }, now, leave);
+        status = observed.state;
+        if (changes.length) alerts.push(...observed.alerts);
+        else if (now - Number(s.startedAt) > 120_000) alerts.push("No bot webhook received. Check the endpoint and bot:get");
+      }
+      return { botId: s.botId, meetingId: s.meetingId, sessionId: s.sessionId, phase: s.phase, status,
         customerRef: s.customerRef, actorRef: s.actorRef, customerSlots: s.customerSlots, userSlots: s.userSlots, alerts };
     });
     return { limits, confirmedBots: Number(totals.confirmedBots), reservations: Number(totals.reservations),
@@ -83,8 +91,7 @@ function failure(error: unknown) {
 
 export async function operations(directory: string, now = Date.now()) {
   const leave = automaticLeave();
-  // Keep the local capacity report useful during outages. Missing data is never
-  // reported as zero usage or proof that an unlisted bot has finished.
+  // Keep the local capacity report useful during outages. Missing data is never reported as zero usage or proof that an unlisted bot has finished.
   const [inventory, usage] = await Promise.allSettled([workspaceBots(), usageSeconds()]);
   const warnings: string[] = [];
   const list = inventory.status === "fulfilled" ? inventory.value : null;

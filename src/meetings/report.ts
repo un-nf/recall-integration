@@ -39,9 +39,7 @@ function summarize(db: DatabaseSync, row: Session) {
     recordings.some(r => unavailable(r.status) || r.transcripts.some(t => unavailable(t.status)));
   const someReady = recordings.some(r => r.status === "recording.done" ||
     r.transcripts.some(t => t.status === "transcript.done"));
-  // Product decision for post-call reports. Require a transcript only when
-  // requested or observed. If your product needs a video download or generated
-  // report, track those jobs separately before claiming that work completed.
+  // This outcome describes webhook evidence. Actual transcript downloads and partial results are tracked separately in review.ts.
   const ready = recordings.length > 0 && recordings.every(r => r.status === "recording.done" &&
     (!row.live || r.transcripts.length > 0) && r.transcripts.every(t => t.status === "transcript.done"));
   let outcome: string;

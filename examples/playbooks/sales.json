@@ -1,0 +1,111 @@
+[
+  {
+    "id": "discovery",
+    "name": "Sales discovery",
+    "cooldownSeconds": 45,
+    "rules": [
+      {
+        "topic": "Pricing",
+        "phrases": [
+          "outside our budget",
+          "outside your budget",
+          "too expensive",
+          "kind of expensive",
+          "sounds expensive",
+          "that's expensive",
+          "a little expensive",
+          "a bit pricey",
+          "can't afford",
+          "don't have the budget",
+          "more than we budgeted",
+          "higher than we expected",
+          "over budget"
+        ],
+        "prompt": "Would a later start date help, or is the total cost the issue?",
+        "rationale": "Separate a timing constraint from a price objection before offering a discount."
+      },
+      {
+        "topic": "Timing",
+        "phrases": [
+          "next quarter",
+          "not ready",
+          "not a good time",
+          "circle back later",
+          "put this on hold",
+          "push this back",
+          "bad timing"
+        ],
+        "prompt": "What would need to change before you could get started?",
+        "rationale": "Identify the milestone holding up a decision and agree on when to reconnect."
+      },
+      {
+        "topic": "Approval",
+        "phrases": [
+          "sign off",
+          "talk to finance",
+          "check with finance",
+          "run this by",
+          "need approval",
+          "my boss",
+          "my manager",
+          "board approval"
+        ],
+        "prompt": "Who else should we bring into the conversation?",
+        "rationale": "Find out who owns the decision and what information they need."
+      },
+      {
+        "topic": "Competition",
+        "phrases": [
+          "another vendor",
+          "our current provider",
+          "another solution",
+          "other tools",
+          "already use",
+          "another platform"
+        ],
+        "prompt": "What would make switching worthwhile for your team?",
+        "rationale": "Let the buyer define the gap in their current setup."
+      }
+    ]
+  },
+  {
+    "id": "rollout",
+    "name": "Implementation",
+    "cooldownSeconds": 45,
+    "rules": [
+      {
+        "topic": "Onboarding",
+        "phrases": [
+          "roll this out",
+          "rollout",
+          "training",
+          "switching over",
+          "implementation"
+        ],
+        "prompt": "Which team would be the best fit for a first rollout?",
+        "rationale": "Scope a small pilot before committing the whole company."
+      },
+      {
+        "topic": "Resources",
+        "phrases": [
+          "outside our budget",
+          "not enough time",
+          "limited capacity",
+          "too expensive"
+        ],
+        "prompt": "What could we start with using the resources you have today?",
+        "rationale": "Find a smaller first step the team can support."
+      },
+      {
+        "topic": "Timeline",
+        "phrases": [
+          "next quarter",
+          "launch date",
+          "deadline"
+        ],
+        "prompt": "Which date do we need to work back from?",
+        "rationale": "Anchor the implementation plan to a concrete deadline."
+      }
+    ]
+  }
+]

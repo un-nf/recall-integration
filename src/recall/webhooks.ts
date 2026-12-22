@@ -22,8 +22,7 @@ export function signingKey(secret?: string): Buffer {
 }
 
 export function verifyWebhook(channel: Channel, headers: IncomingHttpHeaders, raw: Buffer) {
-  // Legacy dashboard subscriptions use an endpoint-specific Svix secret.
-  // The real-time endpoint always uses the workspace secret.
+  // Legacy dashboard subscriptions use an endpoint-specific Svix secret. The real-time endpoint always uses the workspace secret.
   const legacy = channel === "dashboard" && !!process.env.RECALL_SVIX_WEBHOOK_SECRET;
   const prefix = legacy ? "svix" : "webhook";
   const key = signingKey(legacy ? process.env.RECALL_SVIX_WEBHOOK_SECRET

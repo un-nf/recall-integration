@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay · Deal workspace</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside id="rail">
+    <div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 20 16 7h13L16 20z" fill="#9af1ca"/><path d="M7 29 20 16h13L20 29z" fill="#5bcaa0"/></svg>Relay<span>CRM</span></div>
+    <div class="rail-heading"><span>My deals</span><span id="total"></span></div>
+    <label class="search"><i data-icon="search"></i><input id="search" type="search" placeholder="Search deals" aria-label="Search deals"></label>
+    <nav id="deals" aria-label="Deals"></nav>
+    <div class="profile"><span class="avatar">AM</span><div><b>Alex Morgan</b><small>Account executive</small></div></div>
+  </aside>
+  <main>
+    <header>
+      <div class="crumb"><i data-icon="briefcase"></i>Deals<i data-icon="right"></i><b id="crumb"></b></div>
+      <div class="header-actions">
+        <button id="mode" class="plain"></button>
+        <button class="plain" id="review" hidden>Meeting report</button>
+        <button class="plain" id="history"><i data-icon="clock"></i>History</button>
+      </div>
+    </header>
+    <div class="page">
+      <section class="deal">
+        <div id="logo"></div>
+        <div class="deal-text">
+          <div class="title"><h1 id="company"></h1><span id="stage"></span></div>
+          <div class="meta"><b id="value"></b><span id="product"></span><span id="seats"></span></div>
+        </div>
+        <button class="primary" id="record"></button>
+      </section>
+      <p id="notice" role="alert" hidden></p>
+      <div class="columns">
+        <section class="card transcript">
+          <div class="card-heading">
+            <h2><i data-icon="wave"></i>Transcript</h2>
+            <span id="state" class="badge"></span>
+          </div>
+          <div id="lines" role="log" aria-label="Conversation" tabindex="0"></div>
+          <div class="player" id="player">
+            <button id="play" aria-label="Play demo" title="Play demo"></button>
+            <span id="time"></span>
+            <input type="range" min="0" max="11" id="seek" aria-label="Demo progress">
+            <span id="duration">04:55</span>
+            <button class="icon" id="reset" aria-label="Replay from start" title="Replay from start"><i data-icon="replay"></i></button>
+          </div>
+          <div id="liveFooter" hidden></div>
+        </section>
+        <div class="side">
+          <section class="card coach">
+            <div class="card-heading"><h2><i data-icon="spark"></i>Private coach</h2><span class="private"><i data-icon="lock"></i>Only you</span></div>
+            <div class="config">
+              <label>Prospect<select id="prospect"></select></label>
+              <label>Playbook<select id="book"></select></label>
+            </div>
+            <div class="coach-tools"><span id="tracking"></span><button id="practice" disabled>Try phrases</button></div>
+            <div id="hint" aria-live="polite"></div>
+          </section>
+          <section class="card notes">
+            <div class="card-heading">
+              <h2><i data-icon="note"></i>Deal notes</h2>
+              <button id="save" disabled>Save</button>
+            </div>
+            <textarea id="note" aria-label="Deal notes" maxlength="2000" placeholder="Add a follow-up or next step…"></textarea>
+            <div class="note-foot"><span id="saved" role="status">Saved on this device</span><span id="chars"></span></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+  <dialog id="report" aria-labelledby="reportTitle">
+    <div class="dialog-top"><h2 id="reportTitle">Meeting report</h2><button class="icon" id="closeReport" aria-label="Close report"><i data-icon="x"></i></button></div>
+    <div id="reportPicker" hidden>
+      <label class="field">Meeting<select id="reportMeeting"></select></label>
+      <label class="field" hidden>Jump to recording<select id="reportRecording"></select></label>
+    </div>
+    <div id="reportBody"></div>
+  </dialog>
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <div class="dialog-top"><h2 id="dialogTitle"></h2><button class="icon" id="close" aria-label="Close"><i data-icon="x"></i></button></div>
+    <div id="content"></div>
+  </dialog>
+</body>
+</html>

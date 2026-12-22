@@ -108,8 +108,10 @@ test("recovery must be enabled at creation and at delivery", async () => {
 // Exercise deployment mistakes before sending a bot. Once configured, inspect the outbound body for the separate live URL and ensure it contains neither signing secrets nor post-call event names.
 test("the live option requires a secure origin and subscribes only to final speech", async () => {
   process.env.RECALL_LIVE_TRANSCRIPTION = "true";
-  process.env.PUBLIC_API_BASE_URL = "http://example.test";
-  await assert.rejects(runCommand(["create"], directory), /HTTPS origin/);
+  for (const origin of ["http://example.test", "https://localhost:3000", "https://127.0.0.1", "https://[::1]", "https://example.test/webhooks/recall"]) {
+    process.env.PUBLIC_API_BASE_URL = origin;
+    await assert.rejects(runCommand(["create"], directory), /HTTPS origin/);
+  }
   process.env.PUBLIC_API_BASE_URL = "https://example.test";
   await assert.rejects(runCommand(["create"], directory), /VERIFICATION_SECRET/);
   assert.equal(creates.length, 0);

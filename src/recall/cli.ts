@@ -1,6 +1,6 @@
 /** Explicit bot controls. The webhook server can also recover an opted-in failed call. */
 import { setTimeout as wait } from "node:timers/promises";
-import { hasDeparted, operations } from "../meetings/operations.ts";
+import { hasDeparted, localCapacity, operations } from "../meetings/operations.ts";
 import { releaseBot } from "../meetings/limits.ts";
 import { selectedBot, transaction } from "../meetings/store.ts";
 import { meetingStatus } from "../meetings/report.ts";
@@ -11,13 +11,21 @@ import { requestLeave } from "../meetings/recovery.ts";
 export async function runCommand(args: string[], directory = ".local") {
   const [command, argument] = args;
   if ((command === "inventory" || command === "watch") && args.length === 1) {
-    // Run one watcher per workspace. Each poll requests the provider's usage
-    // total once and waits a full minute after completion before checking again.
+    const report = await operations(directory);
+    console.log(JSON.stringify(report, null, 2));
+    if (command === "inventory") return;
+
+    // Follow local webhook updates without polling Recall for lifecycle changes.
+    console.log("Watching local reservations and webhook changes. Run npm run bots:status for fresh workspace totals.");
+    let previous = JSON.stringify(report.local);
     for (;;) {
-      const report = await operations(directory);
-      console.log(JSON.stringify(report, null, 2));
-      if (command === "inventory") return;
-      await wait(60_000);
+      await wait(5000);
+      const local = localCapacity(directory);
+      const snapshot = JSON.stringify(local);
+      if (previous !== snapshot) {
+        console.log(JSON.stringify({ checkedAt: new Date().toISOString(), local }, null, 2));
+        previous = snapshot;
+      }
     }
   }
   if (command === "reconcile") {
@@ -40,8 +48,7 @@ export async function runCommand(args: string[], directory = ".local") {
     if (command === "create" && args.length !== 1) throw new Error("Run npm run bot:create without a call label.");
     const meetingUrl = process.env.RECALL_TEST_MEETING_URL;
     if (!meetingUrl) throw new Error("Set RECALL_TEST_MEETING_URL in .env before creating a bot.");
-    // The example CLI represents one customer and one assistant. The host
-    // application supplies these stable IDs from the authenticated session.
+    // The example CLI represents one customer and one assistant. The host application supplies these stable IDs from the authenticated session.
     const bot = await dispatchBot(directory, {
       ...demoRequest(meetingUrl), meetingId: argument, rejoinOnly: command === "rejoin",
     }, true);

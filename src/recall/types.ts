@@ -10,6 +10,8 @@ export interface CreateBotRequest {
     in_call_recording_timeout: number;
   };
   recording_config?: {
+    video_mixed_mp4?: Record<string, never> | null;
+    retention?: { type: "timed"; hours: number };
     transcript: {
       provider: { recallai_streaming: { mode: "prioritize_low_latency"; language_code: "en" } };
       diarization: { use_separate_streams_when_available: true };

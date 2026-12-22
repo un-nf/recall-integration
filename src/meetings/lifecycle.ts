@@ -1,6 +1,4 @@
-/** The terminal and meeting report use the same ordering, including ties
- * within a millisecond. Delivery time never determines the current status.
- */
+/** The terminal and meeting report use the same ordering, including ties within a millisecond. Delivery time never determines the current status. */
 import { instant } from "./store.ts";
 
 export interface StatusFact {
@@ -29,8 +27,7 @@ export function current(history: StatusFact[]) {
 }
 
 export function supersededBy(incoming: StatusFact, previous: StatusFact[]) {
-  // Permission updates have their own timeline during a call. A completed bot
-  // supersedes both permission and connection updates. Artifacts are independent.
+  // Permission updates have their own timeline during a call. A completed bot supersedes both permission and connection updates. Artifacts are independent.
   const permission = incoming.event.startsWith("bot.recording_permission_");
   const related = previous.filter(f => terminal.has(f.event) ||
     f.event.startsWith("bot.recording_permission_") === permission);

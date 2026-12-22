@@ -92,6 +92,9 @@ test("departure releases concurrency while the rolling start limit remains", asy
   const { id } = await dispatchBot(dir, room("a"));
   const event = { botId: id, event: "bot.call_ended", updatedAt: new Date().toISOString(),
     channel: "dashboard" as const, subCode: null };
+  recordDelivery(dir, "joined", { ...event, event: "bot.in_call_recording", updatedAt: new Date(Date.now() - 5000).toISOString() });
+  recordDelivery(dir, "late", { ...event, event: "bot.joining_call", updatedAt: new Date(Date.now() - 10000).toISOString() });
+  assert.equal(localCapacity(dir).held[0].status, "in_call_recording");
   recordDelivery(dir, "one", event);
   assert.equal(localCapacity(dir).occupied, 0);
   await assert.rejects(dispatchBot(dir, room("b")), /user starts/);
@@ -133,7 +136,7 @@ test("native automatic_leave receives overrides and invalid limits fail before P
   });
 });
 
-// The provider count includes historical bots. Check status filters, pagination and redaction. The next URL is deliberately unrelated to the regional host.
+// Request a separate filtered inventory after reading the total. Only follow a next link on the regional List Bots endpoint.
 test("workspace inventory uses reported usage, flags hangs and separates future and completed calls", async () => {
   const now = Date.now();
   const bot = (code: string, seconds: number) => ({ id: randomUUID(), metadata: { secret: "private" },
@@ -141,7 +144,7 @@ test("workspace inventory uses reported usage, flags hangs and separates future 
     status_changes: [{ code, created_at: new Date(now - seconds*1000).toISOString() }] });
   const pages = [
     { count: 53, next: "https://example.test/private", results: [bot("done",1000)] },
-    { count: 4, next: "https://example.test/private", results: [bot("joining_call",190), bot("ready",-600)] },
+    { count: 4, next: "https://us-west-2.recall.ai/api/v1/bot/?status=in_waiting_room&page=7", results: [bot("joining_call",190), bot("ready",-600)] },
     { count: 4, next: null, results: [bot("call_ended",350),bot("in_call_recording",30)] },
   ];
   const urls: string[] = [];
@@ -158,9 +161,24 @@ test("workspace inventory uses reported usage, flags hangs and separates future 
   assert.equal(report.workspace.processing, 1);
   assert.equal(report.workspace.bots.filter(b => b.alerts.length).length, 2);
   assert.equal(report.needsAttention, true);
-  assert.ok(urls.some(url => url.includes("status=in_waiting_room") && url.endsWith("page=2")));
+  assert.ok(urls.some(url => url.includes("status=in_waiting_room") && url.endsWith("page=7")));
   assert.ok(urls.every(u => u.startsWith("https://us-west-2.recall.ai/api/v1/")));
   assert.doesNotMatch(JSON.stringify(report), /private|test-only/);
+});
+
+// Never send the API key to a host supplied by a pagination URL. Preserve the safe rows and show that the inventory is incomplete.
+test("unexpected pagination targets end the scan without forwarding credentials", async () => {
+  const calls: string[] = [];
+  globalThis.fetch = async url => {
+    calls.push(String(url));
+    return Response.json(String(url).endsWith("usage/") ? { bot_total: 0 } : {
+      count: 30, next: "https://outside.example/api/v1/bot/?page=2", results: [],
+    });
+  };
+  const report = await operations(dir);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(url => url.startsWith("https://us-west-2.recall.ai/api/v1/")));
+  assert.match(report.warnings.join(" "), /Incomplete inventory/);
 });
 
 // An outage must never display a reassuring zero or cancel a customer's session. Keep local visibility even with both provider endpoints unavailable.

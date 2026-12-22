@@ -1,6 +1,4 @@
-/** Dashboard updates describe resource state. Real-time events carry speech.
- * Preserve only the fields needed for dispatch and delivery diagnostics.
- */
+/** Dashboard updates describe resource state. Real-time events carry speech. Preserve only the fields needed for dispatch and delivery diagnostics. */
 import { createHash } from "node:crypto";
 import { hash, markStopped, statusIdentity, transaction } from "./store.ts";
 import { readUtterance, type Utterance } from "./transcript.ts";
@@ -59,9 +57,7 @@ export function parseEvent(channel: Channel, value: unknown, receivedAtMs = Date
   const details = object(data.data);
   const botId = resourceId(data.bot);
   if (live) {
-    // Future coaching belongs after verification and successful deduplication.
-    // A finalized speech event can be a fragment. Never infer participant roles
-    // from its display name or merge fragments across bot sessions by name.
+    // A finalized event can be a fragment. Keep the recording and participant IDs for coaching after verification and deduplication.
     if (!Array.isArray(details.words)) throw new WebhookError(400);
     return {
       channel: "live", event, botId, recordingId: resourceId(data.recording),
@@ -94,8 +90,7 @@ export function recordDelivery(directory: string, deliveryId: string, event: Sta
   return !saveDelivery(directory, deliveryId, event, receivedAt).duplicate;
 }
 
-// Dedupe both the delivery and the logical event. For speech without stable
-// timing, only a repeated delivery ID is safe to collapse.
+// Dedupe both the delivery and the logical event. For speech without stable timing, only a repeated delivery ID is safe to collapse.
 export function saveDelivery(directory: string, deliveryId: string, event: StatusEvent | LiveEvent,
     receivedAt = Date.now()): DeliveryResult {
   const digest = createHash("sha256").update(deliveryId).digest("hex");
@@ -124,14 +119,14 @@ export function saveDelivery(directory: string, deliveryId: string, event: Statu
       identity, botId, event.event, status?.updatedAt ?? null, receivedAt, status?.subCode ?? null,
       recordingId ?? null, transcriptId ?? null, event.channel === "live" ? event.wordCount : null);
     if (!saved.changes) return { duplicate: true };
+    // For durable delivery, insert an outbox entry keyed by identity here in the same transaction. The ledger omits speech, so replaying captions requires a separate retention decision.
     if (["bot.call_ended", "bot.done", "bot.fatal"].includes(event.event)) releaseBot(db, botId);
     if (event.event === "bot.call_ended" || event.event === "bot.recording_permission_denied") {
       markStopped(db, botId);
     }
     if (!status) return { duplicate: false };
 
-    // Classify against the same committed history as the insert. IS also
-    // matches NULL, so a bot never competes with its own media resources.
+    // Classify against the same committed history as the insert. IS also matches NULL, so a bot never competes with its own media resources.
     const prior = db.prepare(`SELECT event,updatedAt FROM events WHERE botId=? AND updatedAt IS NOT NULL
       AND recordingId IS ? AND transcriptId IS ? AND identity<>?`)
       .all(botId, recordingId ?? null, transcriptId ?? null, identity) as unknown as StatusFact[];

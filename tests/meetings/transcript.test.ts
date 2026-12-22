@@ -75,8 +75,7 @@ test("speech appears immediately and each recording gets its own clock lookup", 
   assert.doesNotMatch(lines.join(" "), /private error/);
 });
 
-// Measure from the final word, including when the clock arrives asynchronously.
-// The threshold must not change which words are printed or repeat the speech.
+// Measure from the final word, including when the clock arrives asynchronously. The threshold must not change which words are printed or repeat the speech.
 test("live warnings start at thirty seconds for both first and cached timing", async () => {
   const bot = { id: randomUUID() };
   const recording = { id: randomUUID() };

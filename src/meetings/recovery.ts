@@ -6,14 +6,13 @@ import { demoRequest, roomScope, startSession } from "./dispatch.ts";
 import { hash, instant, latest, markStopped, transaction, withRoomLock } from "./store.ts";
 import type { StatusEvent } from "./events.ts";
 
-// Business policy for the demo. Only replace a bot for a confirmed platform
-// failure. An admission denial, removal or ordinary hangup must stay final.
-// Keep these reasons aligned with the provider's documented fatal subcodes.
+// Business policy for the demo. Only replace a bot for a confirmed platform failure. An admission denial, removal or ordinary hangup must stay final. Keep these reasons aligned with the provider's documented fatal subcodes.
 const transient = new Set([
   "google_meet_internal_error", "zoom_connection_failed",
   "microsoft_teams_internal_error", "microsoft_teams_call_dropped",
 ]);
 const delays = [5_000, 15_000];
+// For multiple workers, schedule a durable recovery job keyed by the failed bot ID. Recheck stop requests and the current session under the shared room lock before replacing a bot.
 const recovering = new Set<string>();
 
 export async function stopRecovery(directory: string, botId: string) {
@@ -29,8 +28,7 @@ export async function requestLeave(directory: string, botId: string, followRecov
     db.prepare("SELECT scope,meetingId,seq FROM sessions WHERE botId=?").get(id));
   return withRoomLock(directory, source ? String(source.scope) : hash([id]), async () => {
     const key = transaction(directory, db => {
-      // A leave without an explicit ID follows a racing automatic replacement,
-      // never an unrelated meeting or a later manual rejoin.
+      // A leave without an explicit ID follows a racing automatic replacement, never an unrelated meeting or a later manual rejoin.
       if (source && followRecovery) {
         const newer = db.prepare("SELECT botId,replacements FROM sessions WHERE meetingId=? AND seq>? ORDER BY seq")
           .all(source.meetingId, source.seq);
@@ -61,9 +59,7 @@ export async function recoverBot(directory: string, event: StatusEvent, pause = 
   if (process.env.RECALL_AUTO_RECOVERY !== "true" || !meetingUrl || event.event !== "bot.fatal" ||
       !event.subCode || !transient.has(event.subCode) || !fresh(event.updatedAt)) return;
 
-  // A real CRM must load the owning customer, original actor, assistant and
-  // occurrence by bot ID. Never take a replacement URL from a webhook.
-  // This scaffold recovers only the currently selected demo customer's bot.
+  // A real CRM must load the owning customer, original actor, assistant and occurrence by bot ID. Never take a replacement URL from a webhook. This scaffold recovers only the currently selected demo customer's bot.
   const request = demoRequest(meetingUrl);
   const scope = roomScope(request);
   const token = hash([directory, scope, event.botId]);
@@ -98,8 +94,7 @@ export async function recoverBot(directory: string, event: StatusEvent, pause = 
   }
 }
 
-// Replay just the recent verified evidence on restart. A completed or superseded
-// session is excluded by the same checks as a new webhook.
+// Replay just the recent verified evidence on restart. A completed or superseded session is excluded by the same checks as a new webhook.
 export function recentFailures(directory: string): StatusEvent[] {
   return transaction(directory, db => db.prepare(`SELECT e.botId,e.updatedAt,e.subCode
     FROM events e JOIN control c ON e.botId=c.botId

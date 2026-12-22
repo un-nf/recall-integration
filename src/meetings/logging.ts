@@ -15,8 +15,7 @@ export function context(event: StatusEvent | LiveEvent) {
   return `bot=${bot}${recording}${transcript}`;
 }
 
-// Metadata only. Speech and participant names belong exclusively to the
-// opt-in interactive display, including when a signed message is replayed.
+// Metadata only. Speech and participant names belong exclusively to the opt-in interactive display, including when a signed message is replayed.
 export function deliveryLine(event: StatusEvent | LiveEvent, result: DeliveryResult, receivedAt: number) {
   const description = `${context(event)} ${event.event}`;
   if (event.channel === "live") {

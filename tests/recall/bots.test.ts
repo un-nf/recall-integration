@@ -82,7 +82,7 @@ test("create and retrieve use regional URLs, authenticated JSON and the returned
 // Invalid URLs, oversized fields and malformed IDs should fail locally. Passing an ID must never let a caller change the requested resource path.
 test("reject malformed meeting inputs and paths locally", async t => {
   const fetch = t.mock.method(globalThis, "fetch");
-  for (const url of ["", "not a link", "http://example.test", "https://user:pass@example.test"]) {
+  for (const url of ["", "not a link", "http://example.test", "https://user:pass@example.test", "https://localhost/meeting", "https://192.0.2.1/room"]) {
     await assert.rejects(createBot({ meetingUrl: url }), /HTTPS meeting URL/);
   }
   await assert.rejects(createBot({ meetingUrl, botName: " " }), /bot name/);
@@ -237,6 +237,8 @@ test("the CLI saves the ID and reopens the same bot without creating another", a
   process.env.RECALL_TEST_MEETING_URL = meetingUrl;
   await runCommand(["create"], directory);
   assert.equal(transaction(directory, selectedBot), id);
+  // A legacy label must never override the selected bot or trigger another POST.
+  await assert.rejects(runCommand(["create", "rehearsal-2"], directory), /without a call label/);
   await runCommand(["get"], directory);
   assert.deepEqual(fetch.mock.calls.map(call => call.arguments[1]?.method), ["POST", "GET"]);
   await runCommand(["leave"], directory);

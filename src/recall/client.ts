@@ -1,4 +1,4 @@
-/** One regional HTTP request. Only callers with an idempotency key opt into retries. */
+/** Reads can retry here. Mutations opt in at the caller with one key for the whole operation. */
 import { setTimeout as wait } from "node:timers/promises";
 import { getRecallConfig } from "../config.ts";
 
@@ -8,7 +8,8 @@ const hints: Record<number, string> = {
   403: "Check workspace permissions.",
   404: "Check the resource ID and workspace region.",
   409: "Check for an existing or in-progress operation.",
-  429: "The workspace is rate limited. Wait before trying again.",
+  429: "The workspace is rate limited.",
+  507: "Recall has no ad hoc bots available.",
 };
 
 export class RecallHttpError extends Error {
@@ -18,7 +19,8 @@ export class RecallHttpError extends Error {
 
   constructor(status: number, retryAfterMs?: number) {
     const hint = hints[status] ?? (status >= 500 ? "Recall reported a server error." : "Request rejected.");
-    super(`Recall HTTP ${status}. ${hint}`);
+    const wait = retryAfterMs ? ` Retry after ${Math.ceil(retryAfterMs / 1000)} seconds.` : "";
+    super(`Recall HTTP ${status}. ${hint}${wait}`);
     this.name = "RecallHttpError";
     this.status = status;
     this.retryAfterMs = retryAfterMs;
@@ -33,7 +35,13 @@ export async function requestRecall(
   body?: object,
   idempotencyKey?: string,
 ): Promise<Response> {
-  const { region, apiKey } = getRecallConfig();
+  const config = getRecallConfig();
+  const send = () => sendOnce(config, method, path, body, idempotencyKey);
+  return method === "GET" ? retryIdempotent(send) : send();
+}
+
+async function sendOnce({ region, apiKey }: ReturnType<typeof getRecallConfig>, method: "GET" | "POST",
+    path: string, body?: object, idempotencyKey?: string): Promise<Response> {
   const signal = AbortSignal.timeout(10_000);
   let response: Response;
   try {
@@ -71,6 +79,9 @@ export async function requestRecall(
       if (Number.isSafeInteger(delay) && Date.now() + delay <= 8.64e15) retryAfterMs = Math.max(0, delay);
     }
   }
+  // Fall back to Recall's retry guidance when the gateway omits Retry-After. Long waits are saved against the original create request.
+  if (response.status === 507) retryAfterMs ??= 30_000;
+  if (response.status === 503) retryAfterMs ??= 10_000;
   // Do not include provider error bodies, which can echo private meeting links.
   throw new RecallHttpError(response.status, retryAfterMs);
 }

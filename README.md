@@ -1,5 +1,7 @@
 # Embed a Recall.ai meeting bot in your app
 
+>> Recall.ai take-home interview. Built in one day.
+
 This repo shows how to send a bot to a meeting, stream a speaker's words into your app and pull the finished transcript and recording after the call.
 
 The demo uses a CRM. A rep opens a deal, enters a meeting link and gets private coaching prompts during the call. If you're building a support tool, start from a ticket instead. The bot and webhook code stays the same.

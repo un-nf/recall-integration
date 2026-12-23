@@ -1,6 +1,6 @@
 # Embed a Recall.ai meeting bot in your app
 
->> Recall.ai take-home interview. Built in one day.
+> Recall.ai take-home interview. Built in one day.
 
 This repo shows how to send a bot to a meeting, stream a speaker's words into your app and pull the finished transcript and recording after the call.
 
